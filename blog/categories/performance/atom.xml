@@ -4,7 +4,7 @@
   <title><![CDATA[Category: Performance | 稀有猿诉]]></title>
   <link href="https://alexhilton.github.io/blog/categories/performance/atom.xml" rel="self"/>
   <link href="https://alexhilton.github.io/"/>
-  <updated>2026-11-24T13:52:14+00:00</updated>
+  <updated>2026-12-04T13:29:16+00:00</updated>
   <id>https://alexhilton.github.io/</id>
   <author>
     <name><![CDATA[Alex Hilton]]></name>
@@ -12,6 +12,308 @@
   </author>
   <generator uri="http://octopress.org/">Octopress</generator>
 
+  
+  <entry>
+    <title type="html"><![CDATA[Android 17 内存预算成为必修课]]></title>
+    <link href="https://alexhilton.github.io/blog/2026/12/04/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional/"/>
+    <updated>2026-12-04T00:00:00+00:00</updated>
+    <id>https://alexhilton.github.io/blog/2026/12/04/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional</id>
+    <content type="html"><![CDATA[<blockquote><p>本文译自「The New Android 17 Standard: Why Memory Budgeting is no Longer Optional」，原文链接<a href="https://medium.com/@santimattius/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional-9e6601410581">https://medium.com/@santimattius/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional-9e6601410581</a>，由Santiago Mattiauda发布于2026年11月13日。</p></blockquote>
+
+<p><a href=""><img src="https://cdn-images-1.medium.com/max/1024/1*klRbYzJCtvRHb0OVLZWutA.png" title="auto auto" ></a></p>
+
+<!-- more -->
+
+
+<p>在配备 4 GB 内存的 Android 17 设备上，应用的标准内存限制为前台 2 GB、后台 1 GB。如果进程超出该限制并耗尽交换空间，系统会在不抛出异常的情况下终止它：没有堆栈跟踪。这些限制属于一项更大的变化：Android 17（API 37）从宽松模式转向<strong>基于设备总内存计算、并通过 Linux 内核中的 cgroups v2 强制执行的每应用内存限制</strong>。在用设备的内存从 4 GB 到 12 GB 乃至 16 GB 的旗舰机不等，同一套代码必须在整个范围内都表现良好。</p>
+
+<p>本文是 Android 资源效率技术系列的开篇，介绍这一变化背后的架构、具体衡量哪个指标、系统如何降级超限应用，以及如何在生产环境中检测由此导致的进程终止。</p>
+
+<h2>本文解答的关键问题</h2>
+
+<ol>
+<li>当应用消耗过多 RAM 时，系统和用户会遇到什么？</li>
+<li>内核如何对进程内存进行分类（<strong>RSS File</strong>、<strong>RSS Anon</strong>、zRAM），其中哪些类别会计入限制？</li>
+<li>Android 17 的<em>内存限制器</em>是什么？它如何使用 cgroups，<code>memory.high</code> 与 <code>memory.swap.max</code> 有何区别？</li>
+<li>应用被终止前会经历哪些阶段？这与<em>低内存杀手</em>有何不同？</li>
+<li>为什么因内存限制导致的终止不会生成堆栈跟踪？</li>
+<li>如何在生产环境中利用 <code>ApplicationExitInfo</code> 和 <code>ProfilingManager</code> 检测这些终止，又如何用 <code>adb</code> 在本地复现？</li>
+<li>什么是<em>应用内存预算</em>（Android 17 QPR2），它与系统限制有何不同？</li>
+</ol>
+
+
+<h2>背景：为什么内存是瓶颈</h2>
+
+<p>用户期望流畅的多任务处理、应用之间的即时切换，以及没有明显开销的后台处理。这一切都取决于系统其余部分还有多少共享 RAM 可用。</p>
+
+<p>当一个应用的内存占用不受控制地增长时，问题不只属于它自己。在 Android 17 之前，由此产生的压力会落到<em>低内存杀手</em>（LMK）身上——这是一个终止缓存和后台进程以回收 RAM 的守护进程。对用户的影响包括：</p>
+
+<ul>
+<li>返回其他应用时<em>冷启动</em>变慢，且界面状态丢失。</li>
+<li>因重新加载资源和内存压缩导致 CPU 与电池消耗增加。</li>
+<li>系统承压时出现界面卡顿、<em>帧率</em>下降和音频<em>卡顿</em>。</li>
+</ul>
+
+
+<p>Android 17 引入了<strong>基于设备总内存的每应用限制</strong>，让<em>异常进程</em>（通常是内存泄漏）不至于拖垮整个系统。官方文档称，目标是在泄漏和异常行为引发系统级不稳定<em>之前</em>加以处理，预计对绝大多数会话的影响很小。</p>
+
+<h3>LMK 与内存限制器：两种不同的机制</h3>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*_oaW4_gCRPw7I79wnKXI0Q.png" alt="无标题图像" /></p>
+
+<h2>Android 内核中物理内存的基础知识</h2>
+
+<p>Linux 以称为<strong>页</strong>的块（通常为 4 KB）来管理内存。Android 根据页的来源和状态对每个页进行分类。</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*y6YeK_vnYEwQEwcScT6k4w.png" alt="无标题图像" /></p>
+
+<h3>驻留集大小（RSS）</h3>
+
+<p><strong>RSS</strong> 是进程驻留在物理 RAM 中的页面数量，分为：</p>
+
+<ul>
+<li><strong>RSS File：</strong> 可执行代码（DEX、.so）和从存储映射的资源。如果页面是干净的，内核可以随时回收。</li>
+<li><strong>RSS Anon：</strong> 没有关联文件的内存。根据官方文档，它包括 Java/Kotlin <em>堆</em>、原生分配（malloc、匿名 mmap）、<strong>位图像素（从 Android 8.0 / API 26 起位于原生堆中）</strong>以及线程栈。</li>
+</ul>
+
+
+<h3>zRAM：RAM 中的压缩交换空间</h3>
+
+<p>Android <strong>不使用磁盘上的交换文件</strong>：它依靠页面压缩（zRAM）和页面回收。zRAM 是一个由 RAM 支持的块设备，内核会把空闲的匿名页压缩后放入其中。它能释放物理内存，但<strong>压缩与解压要消耗 CPU 周期</strong>，而且这些页面仍以压缩形式占用 RAM，并计入进程的内存用量。</p>
+
+<h3>关键指标：匿名 RSS + 交换</h3>
+
+<p>由于匿名内存无法被驱逐，官方文档将其视为应用<strong>真实且不可避免的内存占用</strong>：</p>
+
+<blockquote><p>内存占用 = RSS Anon + Swap（<code>VmSwap</code>）</p></blockquote>
+
+<p>这与 Android Vitals 报告的指标、以及内存限制器评估的指标相同。<strong>文件页（RSS File）不计入</strong>：系统始终可以回收它们。</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*lsdWB7TXbihd3N2TgddJkw.png" alt="无标题图像" /></p>
+
+<h2>Android 17：使用 cgroups v2 的内存限制器</h2>
+
+<h3>之前：Java 堆有上限，其他部分没有</h3>
+
+<p>Java <em>堆</em>受 ART 运行时约束，耗尽时会抛出可处理的 OutOfMemoryError。在 Android 17 之前，主要限制针对 Java <em>堆</em>。</p>
+
+<h3>现在：内核中的每进程限制</h3>
+
+<p>Android 17 使用 <strong>Linux cgroup v2</strong>，根据设备总内存和<strong>进程状态</strong>为每个应用分配限制。内核将 Java 内存与原生内存合并计算，衡量 RSS Anon + swap。</p>
+
+<p>每个应用在自己的内存组（<em>memcg</em>）中，层级大致如下：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*xEvJGuUm5kufwHysNMfzIg.png" alt="无标题图像" /></p>
+
+<p>进程分配的所有页面都会计费到其 <code>memcg</code>，而且计费是分层的：某个 <code>pid</code> 消耗的内存也会计入其父 <code>uid</code>。</p>
+
+<h3>两种内核属性，两种行为</h3>
+
+<p>官方文档指出，该服务依赖两个 cgroup 属性：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*0H-jyxHjx6MjKK8ZnfgSAA.png" alt="无标题图像" /></p>
+
+<h3>取值取决于内存大小与进程状态</h3>
+
+<p>限制并非固定：它取决于设备 RAM 以及进程是否可见。</p>
+
+<ul>
+<li><strong>可见进程（前台）：</strong> 预期工作集更大，因此限制更宽松。</li>
+<li><strong>不可见进程（后台或服务）：</strong> 分配的预算更严格。</li>
+</ul>
+
+
+<p>具体参考官方文档：在 <strong>4 GB</strong> 设备上，标准限制为<strong>前台 2 GB、后台 1 GB</strong>。其他 RAM 区间的完整数值由 AOSP 发布（<em>内存限制器</em>，“标准平台限制”），Play 管理中心（Android Vitals）中的警告与强制执行阈值也会按 RAM 和进程状态相应缩放。</p>
+
+<blockquote><p><strong><em>注意“可感知”的含义。</em></strong> 拥有前台服务、加急任务或用户发起的传输的进程，在限制判定中<em>不算前台</em>：它适用更严格的后台/服务限制。如果应用在后台持续播放音频，应从界面切换到服务时卸载相关资源。</p></blockquote>
+
+<h2>降级与终止的整个过程</h2>
+
+<p>超过限制并不会立即杀死应用，系统会逐步进入几个阶段：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1013/1*rJZv6pnQ0ZW2RgvSlJkJIw.png" alt="无标题图像" /></p>
+
+<h3>第一阶段：内部压力与垃圾回收</h3>
+
+<p>随着 Java <em>堆</em>增长，ART 会加快垃圾回收周期。若压力持续，就会触发代价更高的垃圾回收，暂停线程并造成界面<em>卡顿</em>。</p>
+
+<h3>第二阶段：超过 <code>memory.high</code>、回收与抖动</h3>
+
+<p>超过软限制时，内核会<strong>限流</strong>进程并回收内存：驱逐文件页，并将匿名页压缩进 zRAM。如果应用反复访问刚被压缩的页面，就会进入<strong>抖动</strong>状态：CPU 飙升、设备发热、界面延迟极高、电池消耗加剧。在 <em>Perfetto</em> 中，这表现为应用线程上的<em>直接回收</em>，<code>mem.rss.anon</code> 和 <code>mem.swap</code> 同步上升。</p>
+
+<h3>第三阶段：被内存限制器终止</h3>
+
+<p>如果进程<strong>在 <code>memory.high</code> 之上继续分配匿名内存，并耗尽交换容量（<code>memory.swap.max</code>）</strong>，分配就会失败，系统<strong>静默终止该进程</strong>。</p>
+
+<blockquote><p><strong>与 OutOfMemoryError 的关键区别：</strong> 终止发生在内核/系统层面。没有异常、没有堆栈跟踪，传统的崩溃分析工具（如 Firebase Crashlytics）<strong>不会记录该事件</strong>，因为应用没有机会捕获它。这正是需要 <code>ApplicationExitInfo</code> 的原因。</p></blockquote>
+
+<p>这一顺序解释了为什么卡顿、发热等症状会<strong>先于</strong>终止出现：终止并不是 RSS Anon + swap 一触及限制就发生，而是先越过软限制，随后耗尽交换空间限制才发生。</p>
+
+<h2>生产中的识别和诊断</h2>
+
+<h3>使用 ApplicationExitInfo 进行事后分析</h3>
+
+<p>启动时，使用 <code>ActivityManager.getHistoricalProcessExitReasons()</code> 检查前一个进程终止的原因。对于内存限制器，官方文档描述了两个信号：</p>
+
+<ul>
+<li>“行为变更：所有应用 (Android 17)”页面显示，变更原因是 <code>REASON_OTHER</code>，并且 <code>getDescription()</code> 函数包含字符串“<code>MemoryLimiter:AnonSwap</code>”以及其他信息。</li>
+<li>游戏内存指南还引用了一个专用常量 <code>REASON_MEMORY_LIMITER</code>，该常量从 Android 17 (API 37) 开始可用。</li>
+</ul>
+
+
+<pre><code class="kotlin">import android.app.ActivityManager
+import android.app.ApplicationExitInfo
+import android.content.Context
+import android.os.Build
+private const val MEMORY_LIMITER_TAG = "MemoryLimiter:AnonSwap"
+fun ApplicationExitInfo.isMemoryLimiterKill(): Boolean {
+    // Signal 1: documented in "Behavior changes: all apps" (Android 17)
+    val byDescription = reason == ApplicationExitInfo.REASON_OTHER &amp;&amp;
+        description?.contains(MEMORY_LIMITER_TAG) == true
+    // Signal 2: dedicated constant (requires compileSdk 37)
+    val byConstant = Build.VERSION.SDK_INT &gt;= 37 &amp;&amp;
+        reason == ApplicationExitInfo.REASON_MEMORY_LIMITER
+    return byDescription || byConstant
+}
+fun Context.reportMemoryExits() {
+    val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+    // pid = 0 → all package processes; last 5 exits
+    val exits = am.getHistoricalProcessExitReasons(packageName, 0, 5)
+    exits.forEach { info -&gt;
+        when {
+            info.isMemoryLimiterKill() -&gt;
+                logToAnalytics("memory_limiter_kill", info.processName, info.description)
+            info.reason == ApplicationExitInfo.REASON_LOW_MEMORY -&gt;
+                logToAnalytics("lmk_kill", info.processName, info.description)
+        }
+    }
+}
+</code></pre>
+
+<p>始终记录进程名称、重要性和描述：这些信息可以让你知道是哪个进程终止以及它终止时处于什么状态。</p>
+
+<h3>使用 ProfilingManager 进行主动遥测</h3>
+
+<p><code>ProfilingManager</code> 在 Android 15 (API 35) 中引入，允许你在用户现场捕获堆转储、系统跟踪和原生堆配置文件。Android 17 添加了新的触发器：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*nWOjBiNGLfT_eb3MRYS-OQ.png" alt="无标题图像" /></p>
+
+<p>关键点：<strong><code>TRIGGER_TYPE_ANOMALY</code></strong> 回调发生在系统应用惩罚之前，这意味着它允许你在进程因超出限制而被终止之前收集调试数据。</p>
+
+<pre><code class="kotlin">val profilingManager = applicationContext.getSystemService(ProfilingManager::class.java)
+val executor: Executor = Executors.newSingleThreadExecutor()
+val onResult = Consumer&lt;ProfilingResult&gt; { result -&gt;
+    if (result.errorCode == ProfilingResult.ERROR_NONE) {
+        // Upload the profile for analysis (e.g., with WorkManager)
+        enqueueProfileUpload(result.resultFilePath)
+    }
+}
+// 1) Register the result listener  2) Add the triggers
+profilingManager.registerForAllProfilingResults(executor, onResult)
+profilingManager.addProfilingTriggers(
+    listOf(
+        ProfilingTrigger.Builder(ProfilingTrigger.TRIGGER_TYPE_ANOMALY).build(),
+        ProfilingTrigger.Builder(ProfilingTrigger.TRIGGER_TYPE_OOM).build(),
+    )
+)
+</code></pre>
+
+<p>Android 17 功能和 API 页面上的官方示例使用了相同的模式（结果接收器 + addProfilingTriggers）。这里，日志记录被移到了回调函数之外，并且检查 <code>ERROR_NONE</code> 以确保只上传有效的配置文件。</p>
+
+<p>可以使用 Perfetto 的 <strong>Heap Dump Explorer</strong> 工具（官方文档推荐用于 ART 转储），或 Android CLI 中的 android-profiler 技能（<code>android skills add android-profiler</code>）来分析生成的文件。</p>
+
+<h3>完整检测工作流程</h3>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*1vfwcrMJNnU6zilEo2Butg.png" alt="无标题图像" /></p>
+
+<h3>Android Vitals：P50、P90 和 P99</h3>
+
+<p>在 Play 管理中心，“内存使用量（匿名 RSS + 交换空间）”指标按<strong>进程状态</strong>（前台、可感知服务、后台和缓存）和内存范围进行细分，并提供每日百分位数。官方文档建议使用一条经验法则来检测内存泄漏：比较<strong>按进程名称划分的 P99 和 P50</strong>。资源密集型进程会均匀地拉高所有百分位数，但内存泄漏会随着时间的推移而累积，并导致尾部（P99）出现偏差。根据文档，<strong>P99/P50 比率达到 3.5 或更高表示长时间运行的会话中可能存在内存泄漏</strong>，尽管在某些工作负载下，较高的比率可能是预期行为，因此在得出结论之前应评估具体情况。</p>
+
+<h2>在本地重现并测试限制</h2>
+
+<p>Android 17 在 <code>adb</code> 中加入了 <code>am memory-limiter</code> 子命令，用于调整或禁用任何强制执行内存限制的设备（对不强制执行内存限制的设备无效）：</p>
+
+<pre><code class="sh"># Current status: limits for visible and non-visible processes
+adb shell am memory-limiter status
+# Ignore the limit for a UID, all apps (all), or no apps (none)
+adb shell am memory-limiter ignore &lt;uid&gt;|none|all
+# Set a manual limit for a PID, in MB (max = unlimited, none = restore the system limit)
+adb shell am memory-limiter manual &lt;pid&gt; 30
+</code></pre>
+
+<p>要检查进程的 cgroup（读取 <code>/sys/fs/cgroup</code> 可能需要 root 权限或调试版本；我尚未在生产设备上验证这一点）：</p>
+
+<pre><code class="sh">adb shell cat /proc/&lt;PID&gt;/cgroup            # 0::/apps/uid_&lt;UID&gt;/pid_&lt;PID&gt;
+adb shell cat /sys/fs/cgroup/apps/uid_&lt;UID&gt;/pid_&lt;PID&gt;/memory.current
+adb shell cat /sys/fs/cgroup/apps/uid_&lt;UID&gt;/pid_&lt;PID&gt;/memory.stat   # anon, file, swap...
+adb shell dumpsys meminfo &lt;package&gt;                                   # PSS/RSS breakdown
+</code></pre>
+
+<p>要开始调查，官方文档建议在跟踪应用的关键流程后，使用开发者选项、Android Studio 或 Perfetto 中的“记录堆转储”功能捕获本地堆转储。Android CLI 也提供了 <code>android profiler heapdump</code> 命令（需要 API 29 或更高版本）；可以使用以下命令查看其选项：</p>
+
+<pre><code class="sh">android profiler heapdump --help
+</code></pre>
+
+<h2>不要混淆：应用内存预算（Android 17 QPR2）</h2>
+
+<p>官方文档区分了两个经常被混淆的概念：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*fgrIdTtKkJK1j_SNmkIA_A.png" alt="无标题图像" /></p>
+
+<p>关键点：<strong><code>TRIGGER_TYPE_ANOMALY</code></strong> 回调发生在系统应用惩罚之前，这意味着它允许你在进程因超出限制而被终止之前收集调试数据。</p>
+
+<p>预算在清单文件中声明，无需运行时代码，因此可以在早期版本中安全采用（解析器会忽略未知元素）：</p>
+
+<pre><code class="xml">&lt;application android:label="@string/app_name"&gt;
+    &lt;!-- Baseline budget for the foreground UI --&gt;
+    &lt;memory-budget android:maxMb="200" /&gt;
+    &lt;!-- Tighter budget when only audio is playing in the background --&gt;
+    &lt;memory-budget android:maxMb="120" android:state="perceptible" /&gt;
+    &lt;!-- Minimum budget when the app is fully in the background --&gt;
+    &lt;memory-budget android:maxMb="48" android:state="background" /&gt;
+&lt;/application&gt;
+</code></pre>
+
+<p>官方文档中的相关规则：<strong>最后适用的条款优先</strong>（先放一般性条款，再放具体条款）；预算应<strong>仅应用于优化后的发布版本</strong>；此外，还有一个运行时 API（<code>MemoryBudgetManager</code>）用于监控内存使用情况、向下调整预算以及监听超预算事件。本系列文章将在后续文章中详细介绍此主题。</p>
+
+<h2>行动清单</h2>
+
+<ol>
+<li><strong>测量基线</strong>：按进程状态统计匿名 RSS + swap（Android Vitals 和 <code>dumpsys meminfo</code>）。</li>
+<li><strong>记录 <code>ApplicationExitInfo</code></strong>：启动时上报由内存限制器和 LMK 导致的退出，包括进程名称和重要性。</li>
+<li><strong>在 <code>ProfilingManager</code> 中启用</strong> <code>TRIGGER_TYPE_ANOMALY</code> 和 <code>TRIGGER_TYPE_OOM</code>，以便在进程被杀之前获取堆转储。</li>
+<li><strong>在本地运行</strong>：手动设置内存限制，并在 Perfetto 中查找<em>直接回收</em>。</li>
+<li><strong>在后台精简内存</strong>：在 <code>onTrimMemory</code> 中释放位图缓存和其他可重建资源，并监控可感知服务。</li>
+<li><strong>评估应用内存预算</strong>：如果需要限制<em>工作集</em>，在发布版本中启用。</li>
+</ol>
+
+
+<h2>结论</h2>
+
+<p>Android 17 的内存管理范式要求用<strong>主动的内存预算纪律</strong>取代被动的错误处理。Java 内存和原生内存在 cgroups 下合并为 RSS Anon + swap 计算，超限时先出现性能下降（限流、回收、<em>抖动</em>），最终应用被杀，<strong>且不会留下堆栈跟踪</strong>。</p>
+
+<h2>参考</h2>
+
+<ul>
+<li><a href="https://developer.android.com/about/versions/17/behavior-changes-all#app-memory-limits">行为变更：所有应用 - 应用内存限制</a></li>
+<li><a href="https://developer.android.com/about/versions/17/features">功能和 API - 新的 ProfilingManager 触发器</a></li>
+<li><a href="https://developer.android.com/topic/performance/memory/app-memory-budgets">设置应用内存预算</a></li>
+<li><a href="https://developer.android.com/topic/performance/memory/guide/reclaim">内存回收：驱逐和交换</a></li>
+<li><a href="https://developer.android.com/topic/performance/issues/memory-usage">内存使用情况（匿名 RSS + 交换）</a></li>
+<li><a href="https://developer.android.com/google/play/vitals/memory-usage">Android Vitals：内存使用情况（匿名 RSS + 交换空间）</a></li>
+<li><a href="https://developer.android.com/games/optimize/memory-overview">关于内存管理（内存限制器）</a></li>
+<li><a href="https://developer.android.com/games/optimize/memory-monitoring">监控内存使用情况</a></li>
+<li><a href="https://source.android.com/docs/core/perf/memory-limiter">AOSP：内存限制器（基于 RAM 的默认值）</a></li>
+<li><a href="https://android-developers.googleblog.com/2026/06/prioritizing-memory-efficiency-steps-for-android-17.html">优先考虑内存效率：Android 17 的关键步骤</a></li>
+<li><a href="https://developer.android.com/reference/android/app/ApplicationExitInfo">ApplicationExitInfo</a></li>
+<li><a href="https://developer.android.com/reference/android/os/ProfilingTrigger">ProfilingTrigger</a></li>
+<li><a href="https://perfetto.dev/docs/visualization/heap-dump-explorer">Perfetto：Heap Dump Explorer</a></li>
+<li><a href="https://developer.android.com/tools/agents/android-cli">Android CLI</a></li>
+</ul>
+
+]]></content>
+  </entry>
   
   <entry>
     <title type="html"><![CDATA[卡顿定位：从 UI 线程到 RenderThread]]></title>

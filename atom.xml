@@ -4,7 +4,7 @@
   <title><![CDATA[稀有猿诉]]></title>
   <link href="https://alexhilton.github.io/atom.xml" rel="self"/>
   <link href="https://alexhilton.github.io/"/>
-  <updated>2026-11-24T13:52:14+00:00</updated>
+  <updated>2026-12-04T13:29:16+00:00</updated>
   <id>https://alexhilton.github.io/</id>
   <author>
     <name><![CDATA[Alex Hilton]]></name>
@@ -12,6 +12,376 @@
   </author>
   <generator uri="http://octopress.org/">Octopress</generator>
 
+  
+  <entry>
+    <title type="html"><![CDATA[Android 17 内存预算成为必修课]]></title>
+    <link href="https://alexhilton.github.io/blog/2026/12/04/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional/"/>
+    <updated>2026-12-04T00:00:00+00:00</updated>
+    <id>https://alexhilton.github.io/blog/2026/12/04/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional</id>
+    <content type="html"><![CDATA[<blockquote><p>本文译自「The New Android 17 Standard: Why Memory Budgeting is no Longer Optional」，原文链接<a href="https://medium.com/@santimattius/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional-9e6601410581">https://medium.com/@santimattius/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional-9e6601410581</a>，由Santiago Mattiauda发布于2026年11月13日。</p></blockquote>
+
+<p><a href="https://alexhilton.github.io/blog/2026/12/04/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional/"><img src="https://cdn-images-1.medium.com/max/1024/1*klRbYzJCtvRHb0OVLZWutA.png" title="auto auto" ></a></p>
+
+<!-- more -->
+
+
+<p>在配备 4 GB 内存的 Android 17 设备上，应用的标准内存限制为前台 2 GB、后台 1 GB。如果进程超出该限制并耗尽交换空间，系统会在不抛出异常的情况下终止它：没有堆栈跟踪。这些限制属于一项更大的变化：Android 17（API 37）从宽松模式转向<strong>基于设备总内存计算、并通过 Linux 内核中的 cgroups v2 强制执行的每应用内存限制</strong>。在用设备的内存从 4 GB 到 12 GB 乃至 16 GB 的旗舰机不等，同一套代码必须在整个范围内都表现良好。</p>
+
+<p>本文是 Android 资源效率技术系列的开篇，介绍这一变化背后的架构、具体衡量哪个指标、系统如何降级超限应用，以及如何在生产环境中检测由此导致的进程终止。</p>
+
+<h2>本文解答的关键问题</h2>
+
+<ol>
+<li>当应用消耗过多 RAM 时，系统和用户会遇到什么？</li>
+<li>内核如何对进程内存进行分类（<strong>RSS File</strong>、<strong>RSS Anon</strong>、zRAM），其中哪些类别会计入限制？</li>
+<li>Android 17 的<em>内存限制器</em>是什么？它如何使用 cgroups，<code>memory.high</code> 与 <code>memory.swap.max</code> 有何区别？</li>
+<li>应用被终止前会经历哪些阶段？这与<em>低内存杀手</em>有何不同？</li>
+<li>为什么因内存限制导致的终止不会生成堆栈跟踪？</li>
+<li>如何在生产环境中利用 <code>ApplicationExitInfo</code> 和 <code>ProfilingManager</code> 检测这些终止，又如何用 <code>adb</code> 在本地复现？</li>
+<li>什么是<em>应用内存预算</em>（Android 17 QPR2），它与系统限制有何不同？</li>
+</ol>
+
+
+<h2>背景：为什么内存是瓶颈</h2>
+
+<p>用户期望流畅的多任务处理、应用之间的即时切换，以及没有明显开销的后台处理。这一切都取决于系统其余部分还有多少共享 RAM 可用。</p>
+
+<p>当一个应用的内存占用不受控制地增长时，问题不只属于它自己。在 Android 17 之前，由此产生的压力会落到<em>低内存杀手</em>（LMK）身上——这是一个终止缓存和后台进程以回收 RAM 的守护进程。对用户的影响包括：</p>
+
+<ul>
+<li>返回其他应用时<em>冷启动</em>变慢，且界面状态丢失。</li>
+<li>因重新加载资源和内存压缩导致 CPU 与电池消耗增加。</li>
+<li>系统承压时出现界面卡顿、<em>帧率</em>下降和音频<em>卡顿</em>。</li>
+</ul>
+
+
+<p>Android 17 引入了<strong>基于设备总内存的每应用限制</strong>，让<em>异常进程</em>（通常是内存泄漏）不至于拖垮整个系统。官方文档称，目标是在泄漏和异常行为引发系统级不稳定<em>之前</em>加以处理，预计对绝大多数会话的影响很小。</p>
+
+<h3>LMK 与内存限制器：两种不同的机制</h3>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*_oaW4_gCRPw7I79wnKXI0Q.png" alt="无标题图像" /></p>
+
+<h2>Android 内核中物理内存的基础知识</h2>
+
+<p>Linux 以称为<strong>页</strong>的块（通常为 4 KB）来管理内存。Android 根据页的来源和状态对每个页进行分类。</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*y6YeK_vnYEwQEwcScT6k4w.png" alt="无标题图像" /></p>
+
+<h3>驻留集大小（RSS）</h3>
+
+<p><strong>RSS</strong> 是进程驻留在物理 RAM 中的页面数量，分为：</p>
+
+<ul>
+<li><strong>RSS File：</strong> 可执行代码（DEX、.so）和从存储映射的资源。如果页面是干净的，内核可以随时回收。</li>
+<li><strong>RSS Anon：</strong> 没有关联文件的内存。根据官方文档，它包括 Java/Kotlin <em>堆</em>、原生分配（malloc、匿名 mmap）、<strong>位图像素（从 Android 8.0 / API 26 起位于原生堆中）</strong>以及线程栈。</li>
+</ul>
+
+
+<h3>zRAM：RAM 中的压缩交换空间</h3>
+
+<p>Android <strong>不使用磁盘上的交换文件</strong>：它依靠页面压缩（zRAM）和页面回收。zRAM 是一个由 RAM 支持的块设备，内核会把空闲的匿名页压缩后放入其中。它能释放物理内存，但<strong>压缩与解压要消耗 CPU 周期</strong>，而且这些页面仍以压缩形式占用 RAM，并计入进程的内存用量。</p>
+
+<h3>关键指标：匿名 RSS + 交换</h3>
+
+<p>由于匿名内存无法被驱逐，官方文档将其视为应用<strong>真实且不可避免的内存占用</strong>：</p>
+
+<blockquote><p>内存占用 = RSS Anon + Swap（<code>VmSwap</code>）</p></blockquote>
+
+<p>这与 Android Vitals 报告的指标、以及内存限制器评估的指标相同。<strong>文件页（RSS File）不计入</strong>：系统始终可以回收它们。</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*lsdWB7TXbihd3N2TgddJkw.png" alt="无标题图像" /></p>
+
+<h2>Android 17：使用 cgroups v2 的内存限制器</h2>
+
+<h3>之前：Java 堆有上限，其他部分没有</h3>
+
+<p>Java <em>堆</em>受 ART 运行时约束，耗尽时会抛出可处理的 OutOfMemoryError。在 Android 17 之前，主要限制针对 Java <em>堆</em>。</p>
+
+<h3>现在：内核中的每进程限制</h3>
+
+<p>Android 17 使用 <strong>Linux cgroup v2</strong>，根据设备总内存和<strong>进程状态</strong>为每个应用分配限制。内核将 Java 内存与原生内存合并计算，衡量 RSS Anon + swap。</p>
+
+<p>每个应用在自己的内存组（<em>memcg</em>）中，层级大致如下：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*xEvJGuUm5kufwHysNMfzIg.png" alt="无标题图像" /></p>
+
+<p>进程分配的所有页面都会计费到其 <code>memcg</code>，而且计费是分层的：某个 <code>pid</code> 消耗的内存也会计入其父 <code>uid</code>。</p>
+
+<h3>两种内核属性，两种行为</h3>
+
+<p>官方文档指出，该服务依赖两个 cgroup 属性：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*0H-jyxHjx6MjKK8ZnfgSAA.png" alt="无标题图像" /></p>
+
+<h3>取值取决于内存大小与进程状态</h3>
+
+<p>限制并非固定：它取决于设备 RAM 以及进程是否可见。</p>
+
+<ul>
+<li><strong>可见进程（前台）：</strong> 预期工作集更大，因此限制更宽松。</li>
+<li><strong>不可见进程（后台或服务）：</strong> 分配的预算更严格。</li>
+</ul>
+
+
+<p>具体参考官方文档：在 <strong>4 GB</strong> 设备上，标准限制为<strong>前台 2 GB、后台 1 GB</strong>。其他 RAM 区间的完整数值由 AOSP 发布（<em>内存限制器</em>，“标准平台限制”），Play 管理中心（Android Vitals）中的警告与强制执行阈值也会按 RAM 和进程状态相应缩放。</p>
+
+<blockquote><p><strong><em>注意“可感知”的含义。</em></strong> 拥有前台服务、加急任务或用户发起的传输的进程，在限制判定中<em>不算前台</em>：它适用更严格的后台/服务限制。如果应用在后台持续播放音频，应从界面切换到服务时卸载相关资源。</p></blockquote>
+
+<h2>降级与终止的整个过程</h2>
+
+<p>超过限制并不会立即杀死应用，系统会逐步进入几个阶段：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1013/1*rJZv6pnQ0ZW2RgvSlJkJIw.png" alt="无标题图像" /></p>
+
+<h3>第一阶段：内部压力与垃圾回收</h3>
+
+<p>随着 Java <em>堆</em>增长，ART 会加快垃圾回收周期。若压力持续，就会触发代价更高的垃圾回收，暂停线程并造成界面<em>卡顿</em>。</p>
+
+<h3>第二阶段：超过 <code>memory.high</code>、回收与抖动</h3>
+
+<p>超过软限制时，内核会<strong>限流</strong>进程并回收内存：驱逐文件页，并将匿名页压缩进 zRAM。如果应用反复访问刚被压缩的页面，就会进入<strong>抖动</strong>状态：CPU 飙升、设备发热、界面延迟极高、电池消耗加剧。在 <em>Perfetto</em> 中，这表现为应用线程上的<em>直接回收</em>，<code>mem.rss.anon</code> 和 <code>mem.swap</code> 同步上升。</p>
+
+<h3>第三阶段：被内存限制器终止</h3>
+
+<p>如果进程<strong>在 <code>memory.high</code> 之上继续分配匿名内存，并耗尽交换容量（<code>memory.swap.max</code>）</strong>，分配就会失败，系统<strong>静默终止该进程</strong>。</p>
+
+<blockquote><p><strong>与 OutOfMemoryError 的关键区别：</strong> 终止发生在内核/系统层面。没有异常、没有堆栈跟踪，传统的崩溃分析工具（如 Firebase Crashlytics）<strong>不会记录该事件</strong>，因为应用没有机会捕获它。这正是需要 <code>ApplicationExitInfo</code> 的原因。</p></blockquote>
+
+<p>这一顺序解释了为什么卡顿、发热等症状会<strong>先于</strong>终止出现：终止并不是 RSS Anon + swap 一触及限制就发生，而是先越过软限制，随后耗尽交换空间限制才发生。</p>
+
+<h2>生产中的识别和诊断</h2>
+
+<h3>使用 ApplicationExitInfo 进行事后分析</h3>
+
+<p>启动时，使用 <code>ActivityManager.getHistoricalProcessExitReasons()</code> 检查前一个进程终止的原因。对于内存限制器，官方文档描述了两个信号：</p>
+
+<ul>
+<li>“行为变更：所有应用 (Android 17)”页面显示，变更原因是 <code>REASON_OTHER</code>，并且 <code>getDescription()</code> 函数包含字符串“<code>MemoryLimiter:AnonSwap</code>”以及其他信息。</li>
+<li>游戏内存指南还引用了一个专用常量 <code>REASON_MEMORY_LIMITER</code>，该常量从 Android 17 (API 37) 开始可用。</li>
+</ul>
+
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+<span class='line-number'>6</span>
+<span class='line-number'>7</span>
+<span class='line-number'>8</span>
+<span class='line-number'>9</span>
+<span class='line-number'>10</span>
+<span class='line-number'>11</span>
+<span class='line-number'>12</span>
+<span class='line-number'>13</span>
+<span class='line-number'>14</span>
+<span class='line-number'>15</span>
+<span class='line-number'>16</span>
+<span class='line-number'>17</span>
+<span class='line-number'>18</span>
+<span class='line-number'>19</span>
+<span class='line-number'>20</span>
+<span class='line-number'>21</span>
+<span class='line-number'>22</span>
+<span class='line-number'>23</span>
+<span class='line-number'>24</span>
+<span class='line-number'>25</span>
+<span class='line-number'>26</span>
+<span class='line-number'>27</span>
+</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="k">import</span> <span class="nn">android.app.ActivityManager</span>
+</span><span class='line'><span class="k">import</span> <span class="nn">android.app.ApplicationExitInfo</span>
+</span><span class='line'><span class="k">import</span> <span class="nn">android.content.Context</span>
+</span><span class='line'><span class="k">import</span> <span class="nn">android.os.Build</span>
+</span><span class='line'><span class="k">private</span> <span class="n">const</span> <span class="k">val</span> <span class="py">MEMORY_LIMITER_TAG</span> <span class="p">=</span> <span class="s">&quot;MemoryLimiter:AnonSwap&quot;</span>
+</span><span class='line'><span class="k">fun</span> <span class="nf">ApplicationExitInfo</span><span class="p">.</span><span class="n">isMemoryLimiterKill</span><span class="p">():</span> <span class="n">Boolean</span> <span class="p">{</span>
+</span><span class='line'>    <span class="c1">// Signal 1: documented in &quot;Behavior changes: all apps&quot; (Android 17)</span>
+</span><span class='line'>    <span class="k">val</span> <span class="py">byDescription</span> <span class="p">=</span> <span class="n">reason</span> <span class="p">==</span> <span class="n">ApplicationExitInfo</span><span class="p">.</span><span class="n">REASON_OTHER</span> <span class="p">&amp;&amp;</span>
+</span><span class='line'>        <span class="n">description</span><span class="o">?.</span><span class="n">contains</span><span class="p">(</span><span class="n">MEMORY_LIMITER_TAG</span><span class="p">)</span> <span class="p">==</span> <span class="k">true</span>
+</span><span class='line'>    <span class="c1">// Signal 2: dedicated constant (requires compileSdk 37)</span>
+</span><span class='line'>    <span class="k">val</span> <span class="py">byConstant</span> <span class="p">=</span> <span class="n">Build</span><span class="p">.</span><span class="n">VERSION</span><span class="p">.</span><span class="n">SDK_INT</span> <span class="p">&gt;=</span> <span class="m">37</span> <span class="p">&amp;&amp;</span>
+</span><span class='line'>        <span class="n">reason</span> <span class="p">==</span> <span class="n">ApplicationExitInfo</span><span class="p">.</span><span class="n">REASON_MEMORY_LIMITER</span>
+</span><span class='line'>    <span class="k">return</span> <span class="n">byDescription</span> <span class="p">||</span> <span class="n">byConstant</span>
+</span><span class='line'><span class="p">}</span>
+</span><span class='line'><span class="k">fun</span> <span class="nf">Context</span><span class="p">.</span><span class="n">reportMemoryExits</span><span class="p">()</span> <span class="p">{</span>
+</span><span class='line'>    <span class="k">val</span> <span class="py">am</span> <span class="p">=</span> <span class="n">getSystemService</span><span class="p">(</span><span class="n">Context</span><span class="p">.</span><span class="n">ACTIVITY_SERVICE</span><span class="p">)</span> <span class="k">as</span> <span class="n">ActivityManager</span>
+</span><span class='line'>    <span class="c1">// pid = 0 → all package processes; last 5 exits</span>
+</span><span class='line'>    <span class="k">val</span> <span class="py">exits</span> <span class="p">=</span> <span class="n">am</span><span class="p">.</span><span class="n">getHistoricalProcessExitReasons</span><span class="p">(</span><span class="n">packageName</span><span class="p">,</span> <span class="m">0</span><span class="p">,</span> <span class="m">5</span><span class="p">)</span>
+</span><span class='line'>    <span class="n">exits</span><span class="p">.</span><span class="n">forEach</span> <span class="p">{</span> <span class="n">info</span> <span class="p">-&gt;</span>
+</span><span class='line'>        <span class="k">when</span> <span class="p">{</span>
+</span><span class='line'>            <span class="n">info</span><span class="p">.</span><span class="n">isMemoryLimiterKill</span><span class="p">()</span> <span class="p">-&gt;</span>
+</span><span class='line'>                <span class="n">logToAnalytics</span><span class="p">(</span><span class="s">&quot;memory_limiter_kill&quot;</span><span class="p">,</span> <span class="n">info</span><span class="p">.</span><span class="n">processName</span><span class="p">,</span> <span class="n">info</span><span class="p">.</span><span class="n">description</span><span class="p">)</span>
+</span><span class='line'>            <span class="n">info</span><span class="p">.</span><span class="n">reason</span> <span class="p">==</span> <span class="n">ApplicationExitInfo</span><span class="p">.</span><span class="n">REASON_LOW_MEMORY</span> <span class="p">-&gt;</span>
+</span><span class='line'>                <span class="n">logToAnalytics</span><span class="p">(</span><span class="s">&quot;lmk_kill&quot;</span><span class="p">,</span> <span class="n">info</span><span class="p">.</span><span class="n">processName</span><span class="p">,</span> <span class="n">info</span><span class="p">.</span><span class="n">description</span><span class="p">)</span>
+</span><span class='line'>        <span class="p">}</span>
+</span><span class='line'>    <span class="p">}</span>
+</span><span class='line'><span class="p">}</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>始终记录进程名称、重要性和描述：这些信息可以让你知道是哪个进程终止以及它终止时处于什么状态。</p>
+
+<h3>使用 ProfilingManager 进行主动遥测</h3>
+
+<p><code>ProfilingManager</code> 在 Android 15 (API 35) 中引入，允许你在用户现场捕获堆转储、系统跟踪和原生堆配置文件。Android 17 添加了新的触发器：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*nWOjBiNGLfT_eb3MRYS-OQ.png" alt="无标题图像" /></p>
+
+<p>关键点：<strong><code>TRIGGER_TYPE_ANOMALY</code></strong> 回调发生在系统应用惩罚之前，这意味着它允许你在进程因超出限制而被终止之前收集调试数据。</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+<span class='line-number'>6</span>
+<span class='line-number'>7</span>
+<span class='line-number'>8</span>
+<span class='line-number'>9</span>
+<span class='line-number'>10</span>
+<span class='line-number'>11</span>
+<span class='line-number'>12</span>
+<span class='line-number'>13</span>
+<span class='line-number'>14</span>
+<span class='line-number'>15</span>
+<span class='line-number'>16</span>
+</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="k">val</span> <span class="py">profilingManager</span> <span class="p">=</span> <span class="n">applicationContext</span><span class="p">.</span><span class="n">getSystemService</span><span class="p">(</span><span class="n">ProfilingManager</span><span class="o">::</span><span class="k">class</span><span class="p">.</span><span class="n">java</span><span class="p">)</span>
+</span><span class='line'><span class="k">val</span> <span class="py">executor</span><span class="p">:</span> <span class="n">Executor</span> <span class="p">=</span> <span class="n">Executors</span><span class="p">.</span><span class="n">newSingleThreadExecutor</span><span class="p">()</span>
+</span><span class='line'><span class="k">val</span> <span class="py">onResult</span> <span class="p">=</span> <span class="n">Consumer</span><span class="p">&lt;</span><span class="n">ProfilingResult</span><span class="p">&gt;</span> <span class="p">{</span> <span class="n">result</span> <span class="p">-&gt;</span>
+</span><span class='line'>    <span class="k">if</span> <span class="p">(</span><span class="n">result</span><span class="p">.</span><span class="n">errorCode</span> <span class="p">==</span> <span class="n">ProfilingResult</span><span class="p">.</span><span class="n">ERROR_NONE</span><span class="p">)</span> <span class="p">{</span>
+</span><span class='line'>        <span class="c1">// Upload the profile for analysis (e.g., with WorkManager)</span>
+</span><span class='line'>        <span class="n">enqueueProfileUpload</span><span class="p">(</span><span class="n">result</span><span class="p">.</span><span class="n">resultFilePath</span><span class="p">)</span>
+</span><span class='line'>    <span class="p">}</span>
+</span><span class='line'><span class="p">}</span>
+</span><span class='line'><span class="c1">// 1) Register the result listener  2) Add the triggers</span>
+</span><span class='line'><span class="n">profilingManager</span><span class="p">.</span><span class="n">registerForAllProfilingResults</span><span class="p">(</span><span class="n">executor</span><span class="p">,</span> <span class="n">onResult</span><span class="p">)</span>
+</span><span class='line'><span class="n">profilingManager</span><span class="p">.</span><span class="n">addProfilingTriggers</span><span class="p">(</span>
+</span><span class='line'>    <span class="n">listOf</span><span class="p">(</span>
+</span><span class='line'>        <span class="n">ProfilingTrigger</span><span class="p">.</span><span class="n">Builder</span><span class="p">(</span><span class="n">ProfilingTrigger</span><span class="p">.</span><span class="n">TRIGGER_TYPE_ANOMALY</span><span class="p">).</span><span class="n">build</span><span class="p">(),</span>
+</span><span class='line'>        <span class="n">ProfilingTrigger</span><span class="p">.</span><span class="n">Builder</span><span class="p">(</span><span class="n">ProfilingTrigger</span><span class="p">.</span><span class="n">TRIGGER_TYPE_OOM</span><span class="p">).</span><span class="n">build</span><span class="p">(),</span>
+</span><span class='line'>    <span class="p">)</span>
+</span><span class='line'><span class="p">)</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>Android 17 功能和 API 页面上的官方示例使用了相同的模式（结果接收器 + addProfilingTriggers）。这里，日志记录被移到了回调函数之外，并且检查 <code>ERROR_NONE</code> 以确保只上传有效的配置文件。</p>
+
+<p>可以使用 Perfetto 的 <strong>Heap Dump Explorer</strong> 工具（官方文档推荐用于 ART 转储），或 Android CLI 中的 android-profiler 技能（<code>android skills add android-profiler</code>）来分析生成的文件。</p>
+
+<h3>完整检测工作流程</h3>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*1vfwcrMJNnU6zilEo2Butg.png" alt="无标题图像" /></p>
+
+<h3>Android Vitals：P50、P90 和 P99</h3>
+
+<p>在 Play 管理中心，“内存使用量（匿名 RSS + 交换空间）”指标按<strong>进程状态</strong>（前台、可感知服务、后台和缓存）和内存范围进行细分，并提供每日百分位数。官方文档建议使用一条经验法则来检测内存泄漏：比较<strong>按进程名称划分的 P99 和 P50</strong>。资源密集型进程会均匀地拉高所有百分位数，但内存泄漏会随着时间的推移而累积，并导致尾部（P99）出现偏差。根据文档，<strong>P99/P50 比率达到 3.5 或更高表示长时间运行的会话中可能存在内存泄漏</strong>，尽管在某些工作负载下，较高的比率可能是预期行为，因此在得出结论之前应评估具体情况。</p>
+
+<h2>在本地重现并测试限制</h2>
+
+<p>Android 17 在 <code>adb</code> 中加入了 <code>am memory-limiter</code> 子命令，用于调整或禁用任何强制执行内存限制的设备（对不强制执行内存限制的设备无效）：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+<span class='line-number'>6</span>
+</pre></td><td class='code'><pre><code class='sh'><span class='line'><span class="c"># Current status: limits for visible and non-visible processes</span>
+</span><span class='line'>adb shell am memory-limiter status
+</span><span class='line'><span class="c"># Ignore the limit for a UID, all apps (all), or no apps (none)</span>
+</span><span class='line'>adb shell am memory-limiter ignore &lt;uid&gt;<span class="p">|</span>none<span class="p">|</span>all
+</span><span class='line'><span class="c"># Set a manual limit for a PID, in MB (max = unlimited, none = restore the system limit)</span>
+</span><span class='line'>adb shell am memory-limiter manual &lt;pid&gt; 30
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>要检查进程的 cgroup（读取 <code>/sys/fs/cgroup</code> 可能需要 root 权限或调试版本；我尚未在生产设备上验证这一点）：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+</pre></td><td class='code'><pre><code class='sh'><span class='line'>adb shell cat /proc/&lt;PID&gt;/cgroup            <span class="c"># 0::/apps/uid_&lt;UID&gt;/pid_&lt;PID&gt;</span>
+</span><span class='line'>adb shell cat /sys/fs/cgroup/apps/uid_&lt;UID&gt;/pid_&lt;PID&gt;/memory.current
+</span><span class='line'>adb shell cat /sys/fs/cgroup/apps/uid_&lt;UID&gt;/pid_&lt;PID&gt;/memory.stat   <span class="c"># anon, file, swap...</span>
+</span><span class='line'>adb shell dumpsys meminfo &lt;package&gt;                                   <span class="c"># PSS/RSS breakdown</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>要开始调查，官方文档建议在跟踪应用的关键流程后，使用开发者选项、Android Studio 或 Perfetto 中的“记录堆转储”功能捕获本地堆转储。Android CLI 也提供了 <code>android profiler heapdump</code> 命令（需要 API 29 或更高版本）；可以使用以下命令查看其选项：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+</pre></td><td class='code'><pre><code class='sh'><span class='line'>android profiler heapdump --help
+</span></code></pre></td></tr></table></div></figure>
+
+
+<h2>不要混淆：应用内存预算（Android 17 QPR2）</h2>
+
+<p>官方文档区分了两个经常被混淆的概念：</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*fgrIdTtKkJK1j_SNmkIA_A.png" alt="无标题图像" /></p>
+
+<p>关键点：<strong><code>TRIGGER_TYPE_ANOMALY</code></strong> 回调发生在系统应用惩罚之前，这意味着它允许你在进程因超出限制而被终止之前收集调试数据。</p>
+
+<p>预算在清单文件中声明，无需运行时代码，因此可以在早期版本中安全采用（解析器会忽略未知元素）：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+<span class='line-number'>6</span>
+<span class='line-number'>7</span>
+<span class='line-number'>8</span>
+</pre></td><td class='code'><pre><code class='xml'><span class='line'><span class="nt">&lt;application</span> <span class="na">android:label=</span><span class="s">&quot;@string/app_name&quot;</span><span class="nt">&gt;</span>
+</span><span class='line'>    <span class="c">&lt;!-- Baseline budget for the foreground UI --&gt;</span>
+</span><span class='line'>    <span class="nt">&lt;memory-budget</span> <span class="na">android:maxMb=</span><span class="s">&quot;200&quot;</span> <span class="nt">/&gt;</span>
+</span><span class='line'>    <span class="c">&lt;!-- Tighter budget when only audio is playing in the background --&gt;</span>
+</span><span class='line'>    <span class="nt">&lt;memory-budget</span> <span class="na">android:maxMb=</span><span class="s">&quot;120&quot;</span> <span class="na">android:state=</span><span class="s">&quot;perceptible&quot;</span> <span class="nt">/&gt;</span>
+</span><span class='line'>    <span class="c">&lt;!-- Minimum budget when the app is fully in the background --&gt;</span>
+</span><span class='line'>    <span class="nt">&lt;memory-budget</span> <span class="na">android:maxMb=</span><span class="s">&quot;48&quot;</span> <span class="na">android:state=</span><span class="s">&quot;background&quot;</span> <span class="nt">/&gt;</span>
+</span><span class='line'><span class="nt">&lt;/application&gt;</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>官方文档中的相关规则：<strong>最后适用的条款优先</strong>（先放一般性条款，再放具体条款）；预算应<strong>仅应用于优化后的发布版本</strong>；此外，还有一个运行时 API（<code>MemoryBudgetManager</code>）用于监控内存使用情况、向下调整预算以及监听超预算事件。本系列文章将在后续文章中详细介绍此主题。</p>
+
+<h2>行动清单</h2>
+
+<ol>
+<li><strong>测量基线</strong>：按进程状态统计匿名 RSS + swap（Android Vitals 和 <code>dumpsys meminfo</code>）。</li>
+<li><strong>记录 <code>ApplicationExitInfo</code></strong>：启动时上报由内存限制器和 LMK 导致的退出，包括进程名称和重要性。</li>
+<li><strong>在 <code>ProfilingManager</code> 中启用</strong> <code>TRIGGER_TYPE_ANOMALY</code> 和 <code>TRIGGER_TYPE_OOM</code>，以便在进程被杀之前获取堆转储。</li>
+<li><strong>在本地运行</strong>：手动设置内存限制，并在 Perfetto 中查找<em>直接回收</em>。</li>
+<li><strong>在后台精简内存</strong>：在 <code>onTrimMemory</code> 中释放位图缓存和其他可重建资源，并监控可感知服务。</li>
+<li><strong>评估应用内存预算</strong>：如果需要限制<em>工作集</em>，在发布版本中启用。</li>
+</ol>
+
+
+<h2>结论</h2>
+
+<p>Android 17 的内存管理范式要求用<strong>主动的内存预算纪律</strong>取代被动的错误处理。Java 内存和原生内存在 cgroups 下合并为 RSS Anon + swap 计算，超限时先出现性能下降（限流、回收、<em>抖动</em>），最终应用被杀，<strong>且不会留下堆栈跟踪</strong>。</p>
+
+<h2>参考</h2>
+
+<ul>
+<li><a href="https://developer.android.com/about/versions/17/behavior-changes-all#app-memory-limits">行为变更：所有应用 - 应用内存限制</a></li>
+<li><a href="https://developer.android.com/about/versions/17/features">功能和 API - 新的 ProfilingManager 触发器</a></li>
+<li><a href="https://developer.android.com/topic/performance/memory/app-memory-budgets">设置应用内存预算</a></li>
+<li><a href="https://developer.android.com/topic/performance/memory/guide/reclaim">内存回收：驱逐和交换</a></li>
+<li><a href="https://developer.android.com/topic/performance/issues/memory-usage">内存使用情况（匿名 RSS + 交换）</a></li>
+<li><a href="https://developer.android.com/google/play/vitals/memory-usage">Android Vitals：内存使用情况（匿名 RSS + 交换空间）</a></li>
+<li><a href="https://developer.android.com/games/optimize/memory-overview">关于内存管理（内存限制器）</a></li>
+<li><a href="https://developer.android.com/games/optimize/memory-monitoring">监控内存使用情况</a></li>
+<li><a href="https://source.android.com/docs/core/perf/memory-limiter">AOSP：内存限制器（基于 RAM 的默认值）</a></li>
+<li><a href="https://android-developers.googleblog.com/2026/06/prioritizing-memory-efficiency-steps-for-android-17.html">优先考虑内存效率：Android 17 的关键步骤</a></li>
+<li><a href="https://developer.android.com/reference/android/app/ApplicationExitInfo">ApplicationExitInfo</a></li>
+<li><a href="https://developer.android.com/reference/android/os/ProfilingTrigger">ProfilingTrigger</a></li>
+<li><a href="https://perfetto.dev/docs/visualization/heap-dump-explorer">Perfetto：Heap Dump Explorer</a></li>
+<li><a href="https://developer.android.com/tools/agents/android-cli">Android CLI</a></li>
+</ul>
+
+]]></content>
+  </entry>
   
   <entry>
     <title type="html"><![CDATA[卡顿定位：从 UI 线程到 RenderThread]]></title>
@@ -9260,314 +9630,6 @@
 <li><a href="https://en.wikipedia.org/wiki/Model%E2%80%93view%E2%80%93viewmodel">https://en.wikipedia.org/wiki/Model%E2%80%93view%E2%80%93viewmodel</a></li>
 </ul>
 
-]]></content>
-  </entry>
-  
-  <entry>
-    <title type="html"><![CDATA[Kotlin DSL深度解析：从Gradle脚本到构建你自己的DSL]]></title>
-    <link href="https://alexhilton.github.io/blog/2026/07/11/kotlin-dsl-deep-dive/"/>
-    <updated>2026-07-11T00:00:00+00:00</updated>
-    <id>https://alexhilton.github.io/blog/2026/07/11/kotlin-dsl-deep-dive</id>
-    <content type="html"><![CDATA[<blockquote><p>本文译自「Kotlin DSL Deep Dive: From Gradle Scripts to Building Your Own」，原文链接<a href="https://proandroiddev.com/kotlin-dsl-deep-dive-from-gradle-scripts-to-building-your-own-8e08a1471467">https://proandroiddev.com/kotlin-dsl-deep-dive-from-gradle-scripts-to-building-your-own-8e08a1471467</a>，由Ioannis Anifantakis发布于2026年7月2日。</p></blockquote>
-
-<p><a href="https://alexhilton.github.io/blog/2026/07/11/kotlin-dsl-deep-dive/"><img src="https://miro.medium.com/v2/resize:fit:1400/format:webp/1*Rkq3jXG4CFFJmVPtUcxpQw.png" title="auto auto" ></a></p>
-
-<!-- more -->
-
-
-<p>引言</p>
-
-<p><a href="https://github.com/ioannisa/HtmlBuilder-Kotlin-DSL-Demo"><strong>https://github.com/ioannisa/HtmlBuilder-Kotlin-DSL-Demo</strong></a></p>
-
-<blockquote><p><strong><em>重要提示：</em></strong></p>
-
-<p><strong><em>本文中的所有代码都位于上面链接的配套项目中。</em></strong></p>
-
-<p><em>这是一个 Android 应用，它会在实时 WebView 中渲染 DSL 的输出，并提供一个交互式标签页，你可以在其中添加产品并查看第 5 部分中的循环重新渲染。</em></p>
-
-<p><em>DSL 本身位于一个纯 Kotlin 文件中，没有任何 Android 导入，并且单元测试会逐字逐句地验证下面打印的每个输出。</em></p></blockquote>
-
-<p>第 1 部分：“DSL”的真正含义</p>
-
-<p>有些语言是内部 DSL 的良好宿主；有些很糟糕。 Kotlin 恰好是最好的之一，这并非偶然 - JetBrains 在设计这些功能时明确考虑了 DSL。他们一共有五个，第五个是承担重任的人。</p>
-
-<h3>功能 1：尾随 lambda 语法</h3>
-
-<p>在 Kotlin 中，如果函数的最后一个参数是 lambda，你可以将其移到括号之外：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-<span class='line-number'>3</span>
-<span class='line-number'>4</span>
-<span class='line-number'>5</span>
-<span class='line-number'>6</span>
-<span class='line-number'>7</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="c1">// These are the same call:</span>
-</span><span class='line'><span class="n">repeat</span><span class="p">(</span><span class="m">3</span><span class="p">,</span> <span class="p">{</span>
-</span><span class='line'>  <span class="n">println</span><span class="p">(</span><span class="s">&quot;Hi&quot;</span><span class="p">)</span>
-</span><span class='line'><span class="p">})</span>
-</span><span class='line'><span class="n">repeat</span><span class="p">(</span><span class="m">3</span><span class="p">)</span> <span class="p">{</span>
-</span><span class='line'>  <span class="n">println</span><span class="p">(</span><span class="s">&quot;Hi&quot;</span><span class="p">)</span>
-</span><span class='line'><span class="p">}</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p>如果 lambda 是 <em>only</em> 参数，则可以完全删除括号：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-<span class='line-number'>3</span>
-<span class='line-number'>4</span>
-<span class='line-number'>5</span>
-<span class='line-number'>6</span>
-<span class='line-number'>7</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="c1">// These are the same call:</span>
-</span><span class='line'><span class="n">run</span><span class="p">({</span>
-</span><span class='line'>  <span class="n">println</span><span class="p">(</span><span class="s">&quot;Hi&quot;</span><span class="p">)</span>
-</span><span class='line'><span class="p">})</span>
-</span><span class='line'><span class="n">run</span> <span class="p">{</span>
-</span><span class='line'>  <span class="n">println</span><span class="p">(</span><span class="s">&quot;Hi&quot;</span><span class="p">)</span>
-</span><span class='line'><span class="p">}</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p>暂停一下第二个例子。 <code>run { ... }</code> 看起来不像函数调用。它看起来像一个语言关键字。就像带有块的“if”或“while”。这种错觉是每个 Kotlin DSL 的基础。当你在 Gradle 文件中看到以下内容时：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-<span class='line-number'>3</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">dependencies</span> <span class="p">{</span>
-</span><span class='line'>    <span class="c1">// ...</span>
-</span><span class='line'><span class="p">}</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p>…你正在查看一个名为“dependency”的函数，该函数使用单个 lambda 参数进行调用。就是这样。 Gradle 语法之谜已经解开了一半。</p>
-
-<h3>特性2：扩展功能</h3>
-
-<p>Kotlin 允许你向你不拥有的类型添加函数：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="k">fun</span> <span class="nf">String</span><span class="p">.</span><span class="n">shout</span><span class="p">()</span> <span class="p">=</span> <span class="k">this</span><span class="p">.</span><span class="n">uppercase</span><span class="p">()</span> <span class="p">+</span> <span class="s">&quot;!!!&quot;</span>
-</span><span class='line'><span class="s">&quot;hello&quot;</span><span class="p">.</span><span class="n">shout</span><span class="p">()</span>  <span class="c1">// &quot;HELLO!!!&quot;</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p>“String”是标准库中的最终类，但我们只是给了它一个新方法。 （<em>在底层，它编译为一个以字符串作为参数的静态函数，因此实际上没有修改任何类。</em>）对于 DSL，这意味着你可以将域词汇附加到任何类型，包括来自你不控制的库的类型。</p>
-
-<p>如果你是一名 Android 开发人员，那么你已经拥有了一大堆这些库：<strong>KTX 库</strong>（<code>core-ktx</code>、<code>fragment-ktx</code> 等）本质上是此功能的产品化；将 Java Android API 封装在惯用的 Kotlin 中的扩展函数，因此你可以编写 <code>view.isVisible = true</code> 而不是 <code>view.visibility = View.VISIBLE</code>。</p>
-
-<p><strong>KTX 和 DSL 是同一个工具箱中的近亲，但有着不同的目标：</strong></p>
-
-<ul>
-<li>KTX 使<em>单次通话</em>变得更好；</li>
-<li>DSL 使用接收器（功能 5，即将推出）来构建<em>嵌套结构</em>。</li>
-</ul>
-
-
-<p>这条线在一些地方变得模糊——来自 core-ktx 的“sharedPreferences.edit { putString(&ldquo;key&rdquo;, value) }”是一个带有接收器的 lambda，一个单块迷你 DSL。</p>
-
-<p>为了消除混淆，本文旨在解决：<strong>KTX 与 </strong> <code>**.kts**</code> 无关 — 一个是库命名约定，另一个是 Kotlin 脚本的文件扩展名，我们将在第 3 部分中介绍。</p>
-
-<h3>特性 3：中缀函数</h3>
-
-<p>可以在没有点和括号的情况下调用标记为“infix”的函数：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">infix</span> <span class="k">fun</span> <span class="nf">Int</span><span class="p">.</span><span class="n">times</span><span class="p">(</span><span class="n">str</span><span class="p">:</span> <span class="n">String</span><span class="p">)</span> <span class="p">=</span> <span class="n">str</span><span class="p">.</span><span class="n">repeat</span><span class="p">(</span><span class="k">this</span><span class="p">)</span>
-</span><span class='line'><span class="m">3</span> <span class="n">times</span> <span class="s">&quot;Hey &quot;</span>  <span class="c1">// &quot;Hey Hey Hey &quot;</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p>你已经使用了它而没有注意到：<code>mapOf("a" to 1)</code> 中的<code>to</code> 不是语法。它是泛型类型的中缀扩展函数，返回“Pair”。</p>
-
-<p>测试框架非常依赖于此。 Kotest 的“结果应该是 42”是一个中缀函数调用。</p>
-
-<h3>特性 4：运算符重载</h3>
-
-<p>Kotlin 允许你通过带有“operator”关键字的函数定义“+”、“-”、“[]”、“()”和友元对你的类型的含义：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">operator</span> <span class="k">fun</span> <span class="nf">File</span><span class="p">.</span><span class="n">plus</span><span class="p">(</span><span class="n">other</span><span class="p">:</span> <span class="n">File</span><span class="p">):</span> <span class="n">File</span> <span class="p">=</span> <span class="n">File</span><span class="p">(</span><span class="k">this</span><span class="p">,</span> <span class="n">other</span><span class="p">.</span><span class="n">name</span><span class="p">)</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p>Gradle 的 Kotlin DSL 在 <code>sourceSets["main"]</code> 等地方使用了它。该括号访问是对类似集合的容器的“operator fun get(name: String)”调用。</p>
-
-<h3>特征 5：带有接收器的 Lambda 函数——大接收器</h3>
-
-<p><strong>这就是功能。如果你理解了本节，你就理解了 Kotlin DSL。如果需要，请阅读两遍；之后的一切都取决于它。</strong></p>
-
-<p>带有参数的普通 lambda 看起来像这样：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-<span class='line-number'>3</span>
-<span class='line-number'>4</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="k">val</span> <span class="py">greet</span><span class="p">:</span> <span class="p">(</span><span class="n">StringBuilder</span><span class="p">)</span> <span class="p">-&gt;</span> <span class="n">Unit</span> <span class="p">=</span> <span class="p">{</span> <span class="n">sb</span> <span class="p">-&gt;</span>
-</span><span class='line'>    <span class="n">sb</span><span class="p">.</span><span class="n">append</span><span class="p">(</span><span class="s">&quot;Hello&quot;</span><span class="p">)</span>
-</span><span class='line'>    <span class="n">sb</span><span class="p">.</span><span class="n">append</span><span class="p">(</span><span class="s">&quot;, world&quot;</span><span class="p">)</span>
-</span><span class='line'><span class="p">}</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p>在 lambda 内部，我们必须通过参数 <code>sb</code> 来执行任何操作<em>（或者</em><code>_it_</code><em>如果你没有为参数指定名称）</em>。现在看看带有receiver<em>版本的</em>lambda：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-<span class='line-number'>3</span>
-<span class='line-number'>4</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="k">val</span> <span class="py">greet</span><span class="p">:</span> <span class="n">StringBuilder</span><span class="p">.()</span> <span class="p">-&gt;</span> <span class="n">Unit</span> <span class="p">=</span> <span class="p">{</span>
-</span><span class='line'>    <span class="n">append</span><span class="p">(</span><span class="s">&quot;Hello&quot;</span><span class="p">)</span>
-</span><span class='line'>    <span class="n">append</span><span class="p">(</span><span class="s">&quot;, world&quot;</span><span class="p">)</span>
-</span><span class='line'><span class="p">}</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p>有两件事发生了变化：</p>
-
-<ul>
-<li>类型从 <code>(StringBuilder) -&gt; Unit</code> 变为 <code>StringBuilder.() -&gt; Unit</code>。将其理解为“StringBuilder 上的函数”而不是“采用 StringBuilder 的函数”。匿名扩展函数。</li>
-<li>在 lambda 内部，参数消失了。我们直接调用 <code>append(...)</code> 而不是 <code>sb.append(...)</code></li>
-</ul>
-
-
-<p>为什么这样有效？因为在带有接收器的 lambda 中，<code>**this**</code> <strong>是接收器对象</strong>。 lambda 的主体就像“StringBuilder”的方法一样执行。就像你不在类自己的方法中编写 this.append() 一样，你也不会在这里编写它。接收者是隐式的。</p>
-
-<blockquote><p><strong><em>现在将其与尾随 lambda 语法结合起来。</em></strong></p></blockquote>
-
-<p>这是一个微小但完整的 DSL 风格的函数。这是标准库的“buildString”使用的模式：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-<span class='line-number'>3</span>
-<span class='line-number'>4</span>
-<span class='line-number'>5</span>
-<span class='line-number'>6</span>
-<span class='line-number'>7</span>
-<span class='line-number'>8</span>
-<span class='line-number'>9</span>
-<span class='line-number'>10</span>
-<span class='line-number'>11</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="c1">// DSL Definition</span>
-</span><span class='line'><span class="k">fun</span> <span class="nf">buildString</span><span class="p">(</span><span class="n">builderAction</span><span class="p">:</span> <span class="n">StringBuilder</span><span class="p">.()</span> <span class="p">-&gt;</span> <span class="n">Unit</span><span class="p">):</span> <span class="n">String</span> <span class="p">{</span>
-</span><span class='line'>    <span class="k">val</span> <span class="py">sb</span> <span class="p">=</span> <span class="n">StringBuilder</span><span class="p">()</span>
-</span><span class='line'>    <span class="n">sb</span><span class="p">.</span><span class="n">builderAction</span><span class="p">()</span>   <span class="c1">// run the lambda with sb as the receiver</span>
-</span><span class='line'>    <span class="k">return</span> <span class="n">sb</span><span class="p">.</span><span class="n">toString</span><span class="p">()</span>
-</span><span class='line'><span class="p">}</span>
-</span><span class='line'><span class="c1">// Call site</span>
-</span><span class='line'><span class="k">val</span> <span class="py">message</span> <span class="p">=</span> <span class="n">buildString</span> <span class="p">{</span>
-</span><span class='line'>    <span class="n">append</span><span class="p">(</span><span class="s">&quot;Hello&quot;</span><span class="p">)</span>
-</span><span class='line'>    <span class="n">append</span><span class="p">(</span><span class="s">&quot;, world&quot;</span><span class="p">)</span>
-</span><span class='line'><span class="p">}</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p><strong>查看调用站点。</strong> 一个块，你可以在其中“<em>just say</em>” <code>append(...)</code> 并且它可以工作。视线中没有物体，没有点，没有样板。感觉就像是一种用于字符串构建的特殊迷你语言。就是普通Kotlin的三行。</p>
-
-<blockquote><p><strong>这就是整个技巧。_</strong> <em>你见过的每一个 Kotlin DSL</em>（Gradle、Ktor 的路由、kotlinx.html）<em>是接受带有接收器的 lambda 表达式的函数的某种排列，因此每个</em> <code>_{ }_</code> <em>block 会改变</em> <code>_this_</code> <em>是什么，从而改变你可以“直接说”的函数。</em></p>
-
-<p><strong><em>Jetpack Compose 层位于顶部</em></strong><em>。一个编译器插件，重组，</em><code>_@Composable_</code><em>machinery。但它的作用域块，比如</em><code>_RowScope_</code><em>决定</em><code>_weight()_</code><em>合法，正是这个接收器技巧。</em></p></blockquote>
-
-<p><strong>并且你一直在没有 DSL 标签的情况下使用它：</strong></p>
-
-<p>标准库的作用域函数（“apply”、“run”、“with”）是建立在其他任何东西之上的微型 DSL。 <code>person.apply { name = "Ioannis" }</code> 只是一个以 <code>person</code> 作为接收者的 lambda。</p>
-
-<p>嵌套块只是嵌套接收器：</p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-<span class='line-number'>3</span>
-<span class='line-number'>4</span>
-<span class='line-number'>5</span>
-<span class='line-number'>6</span>
-<span class='line-number'>7</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">html</span> <span class="p">{</span>            <span class="c1">// &#39;this&#39; is an Html object  → you can call body()</span>
-</span><span class='line'>    <span class="n">body</span> <span class="p">{</span>        <span class="c1">// &#39;this&#39; is a Body object   → you can call p()</span>
-</span><span class='line'>        <span class="n">p</span> <span class="p">{</span>       <span class="c1">// &#39;this&#39; is a P object      → you can call text fns</span>
-</span><span class='line'>            <span class="p">+</span><span class="s">&quot;Hello&quot;</span>
-</span><span class='line'>        <span class="p">}</span>
-</span><span class='line'>    <span class="p">}</span>
-</span><span class='line'><span class="p">}</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<blockquote><p><em>每一层嵌套都会交换一个新的隐式接收器，从而交换一个新的词汇表。</em> <strong><em>这就是 DSL 获得结构的方式：类型系统本身决定在哪里允许什么。</em></strong></p>
-
-<p><em>Write</em> <code>_body { body { } }_</code> <em>它不会编译。</em> <code>_Body_</code> <em>没有</em> <code>_body()_</code> <em>函数。你的“语言”有语法规则，由编译器强制执行，免费。</em></p></blockquote>
-
-<p>我们将在第 5 部分中准确构建这个 HTML DSL。但首先，让我们利用我们对带你来到这里的文件的新知识。</p>
-
-<p>第 3 部分：“.kts”文件实际上是什么</p>
-
-<p>构建 DSL 是一个设计练习，然后才是编码练习。食谱：</p>
-
-<ol>
-<li><strong>决定调用站点应该是什么样子。</strong> 首先编写梦想代码，就好像 DSL 已经存在一样。</li>
-<li><strong>识别接收者。</strong> 你梦想代码中的每个“{ }”块都需要一个类。该类的成员定义了块内的合法内容。</li>
-<li><strong>编写构建器函数</strong>来创建接收者对象，将用户的 lambda 应用于它，并向父级注册结果。</li>
-<li><strong>添加护栏</strong>（<code>@DslMarker</code> - 即将推出），以便编译器强制执行你的语法。</li>
-</ol>
-
-
-<p><strong>我们梦想的代码：我们承诺的 HTML 构建器：</strong></p>
-
-<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
-<span class='line-number'>2</span>
-<span class='line-number'>3</span>
-<span class='line-number'>4</span>
-<span class='line-number'>5</span>
-<span class='line-number'>6</span>
-<span class='line-number'>7</span>
-<span class='line-number'>8</span>
-<span class='line-number'>9</span>
-<span class='line-number'>10</span>
-<span class='line-number'>11</span>
-<span class='line-number'>12</span>
-<span class='line-number'>13</span>
-<span class='line-number'>14</span>
-</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="k">val</span> <span class="py">page</span> <span class="p">=</span> <span class="n">html</span> <span class="p">{</span>
-</span><span class='line'>    <span class="n">head</span> <span class="p">{</span>
-</span><span class='line'>        <span class="n">title</span> <span class="p">{</span> <span class="p">+</span><span class="s">&quot;My Page&quot;</span> <span class="p">}</span>
-</span><span class='line'>    <span class="p">}</span>
-</span><span class='line'>    <span class="n">body</span> <span class="p">{</span>
-</span><span class='line'>        <span class="n">h1</span> <span class="p">{</span> <span class="p">+</span><span class="s">&quot;Welcome&quot;</span> <span class="p">}</span>
-</span><span class='line'>        <span class="n">p</span> <span class="p">{</span>
-</span><span class='line'>            <span class="p">+</span><span class="s">&quot;This entire page is &quot;</span>
-</span><span class='line'>            <span class="n">b</span> <span class="p">{</span> <span class="p">+</span><span class="s">&quot;plain Kotlin&quot;</span> <span class="p">}</span>
-</span><span class='line'>            <span class="p">+</span><span class="s">&quot;.&quot;</span>
-</span><span class='line'>        <span class="p">}</span>
-</span><span class='line'>    <span class="p">}</span>
-</span><span class='line'><span class="p">}</span>
-</span><span class='line'><span class="n">println</span><span class="p">(</span><span class="n">page</span><span class="p">.</span><span class="n">render</span><span class="p">())</span>
-</span></code></pre></td></tr></table></div></figure>
-
-
-<p>我们需要发明三件事：</p>
-
-<ul>
-<li>标签类别（接收者），</li>
-<li>构建器函数（<code>html</code>、<code>body</code>、<code>p</code>&hellip;）、</li>
-<li>以及那个奇怪的 <code>+"text"</code> 语法。</li>
-</ul>
-
-
-<p>我们开始吧。</p>
-
-<p>第 5 部分：逐步构建 HTML DSL</p>
-
-<p>现在你可以了，更难的问题是：你应该吗？</p>
-
-<p>**当你描述<em>结构化、嵌套、声明性</em>事物时，请使用 DSL：配置、UI 树、标记、路由表、测试场景、查询构建器。当代码的形状可以反映数据的形状时，当类型系统可以强制执行“什么去哪里”时，以及当许多人经常阅读或编写这些描述时，该模式就会发光。这正是 Gradle、Compose 和 Ktor 驻扎在这里的原因。</p>
-
-<p><strong>当</strong>逻辑是顺序的而不是结构化的（简单的函数更清晰）时，当只有一个调用站点时（抽象成本超过它节省的成本），或者当你纯粹受到美学的诱惑时，请跳过 DSL。 DSL 是一个带有意见的 API——每一个意见都是下一个开发人员必须学习的东西。问题“这个函数在哪里定义的？”以及“现在‘这个’是什么？”在深度嵌套的接收器范围内变得更难回答；好的 DSL 可以保持嵌套浅和词汇量小。与任何聪明的 API 一样，如果没有设计规范，DSL 的增长就会变成迷宫：调用站点的魔法意味着它下面的间接性。调试也继承了这种间接性——当 DSL 内部出现故障时，堆栈跟踪通常指向构建器内部而不是导致问题的调用站点，因此尽早投资于良好的错误消息。</p>
-
-<p>一个合理的经验法则是：DSL 必须由很多人多次编写，或者阅读的次数远多于其实现 — 否则会编写出无聊的代码。</p>
-
-<p>TL;DR——整篇文章六行</p>
 ]]></content>
   </entry>
   
