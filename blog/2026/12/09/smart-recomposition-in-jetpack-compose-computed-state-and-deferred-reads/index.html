@@ -1,0 +1,697 @@
+
+<!DOCTYPE html>
+<!--[if IEMobile 7 ]><html class="no-js iem7"><![endif]-->
+<!--[if lt IE 9]><html class="no-js lte-ie8"><![endif]-->
+<!--[if (gt IE 8)|(gt IEMobile 7)|!(IEMobile)|!(IE)]><!--><html class="no-js" lang="en"><!--<![endif]-->
+<head>
+  <meta charset="utf-8">
+  <title>Compose 智能重组：计算状态与延迟读取 - 稀有猿诉</title>
+  <meta name="author" content="Alex Hilton">
+
+  
+  <meta name="description" content="介绍 Jetpack Compose 中 computedStateOf 与 derivedStateOf 的取舍，以及如何通过延迟状态读取把工作移到布局或绘制阶段，从而减少无效重组并正确评估优化收益。">
+  <meta name="keywords" content="Jetpack Compose, Android">
+
+  <!-- http://t.co/dKP3o1e -->
+  <meta name="HandheldFriendly" content="True">
+  <meta name="MobileOptimized" content="320">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+
+  
+  <link rel="canonical" href="https://alexhilton.github.io/blog/2026/12/09/smart-recomposition-in-jetpack-compose-computed-state-and-deferred-reads">
+  <link href="/favicon.png" rel="icon">
+  <link href="/stylesheets/screen.css" media="screen, projection" rel="stylesheet" type="text/css">
+  <link href="/atom.xml" rel="alternate" title="稀有猿诉" type="application/atom+xml">
+  <script src="/javascripts/modernizr-2.0.js"></script>
+  <script src="https://code.jquery.com/jquery-3.6.4.min.js" integrity="sha256-oP6HI9z1XaZNBrJURtCoUT5SUnxFr8s3BzRl+cbzUq8=" crossorigin="anonymous"></script>
+  <script>!window.jQuery && document.write(unescape('%3Cscript src="./javascripts/libs/jquery.min.js"%3E%3C/script%3E'))</script>
+  <script src="/javascripts/octopress.js" type="text/javascript"></script>
+  <script src="/javascripts/toolbar.js" type="text/javascript"></script>
+  <!--Fonts from Google"s Web font directory at http://google.com/webfonts -->
+<link href="//fonts.lug.ustc.edu.cn/css?family=PT+Serif:regular,italic,bold,bolditalic" rel="stylesheet" type="text/css">
+<link href="//fonts.lug.ustc.edu.cn/css?family=PT+Sans:regular,italic,bold,bolditalic" rel="stylesheet" type="text/css">
+
+<!-- for Gitment -->
+<link rel="stylesheet" href="https://imsun.github.io/gitment/style/default.css">
+
+<!-- for favicon -->
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
+<link rel="manifest" href="/site.webmanifest">
+<link rel="mask-icon" href="/safari-pinned-tab.svg" color="#5bbad5">
+<meta name="msapplication-TileColor" content="#da532c">
+<meta name="theme-color" content="#ffffff">
+
+  
+
+</head>
+
+<body   >
+  <header role="banner"><hgroup>
+  <h1><a href="/">稀有猿诉</a></h1>
+  
+    <h2>十年磨一剑，历炼出锋芒，说话千百句，不如码二行。</h2>
+  
+</hgroup>
+
+</header>
+  <nav role="navigation"><ul class="subscription" data-subscription="rss">
+  <li><a href="/atom.xml" rel="subscribe-rss" title="subscribe via RSS">RSS</a></li>
+  
+</ul>
+  
+<form action="https://www.google.com.hk/search" method="get">
+  <fieldset role="search">
+    <input type="hidden" name="q" value="site:alexhilton.github.io" />
+    <input class="search" type="text" name="q" results="0" placeholder="Search"/>
+  </fieldset>
+</form>
+  
+<ul class="main-navigation">
+  <li><a href="/">Home</a></li>
+  <li><a href="/blog/archives">Archives</a></li>
+  <li><a href="/donation">Donation</a></li>
+  <li><a href="/about">About</a></li>
+</ul>
+
+</nav>
+  <div id="main">
+    <div id="content">
+      <div>
+<article class="hentry" role="article">
+  
+  <header>
+    
+      <h1 class="entry-title">Compose 智能重组：计算状态与延迟读取</h1>
+    
+    
+      <p class="meta">
+        
+
+
+
+
+<time class='entry-date' datetime='2026-12-09'><span class='date'><span class='date-month'>Dec</span> <span class='date-day'>9</span><span class='date-suffix'>th</span>, <span class='date-year'>2026</span></span> <span class='time'>12:00 am</span></time>
+        
+      </p>
+    
+  </header>
+
+
+<div class="entry-content"><blockquote><p>本文译自「Smart Recomposition in Jetpack Compose: Computed State and Deferred Reads」，原文链接<a href="https://proandroiddev.com/jetpack-compose-state-read-optimization-64e9fcbc4ca0">https://proandroiddev.com/jetpack-compose-state-read-optimization-64e9fcbc4ca0</a>，由Ravi Rawal发布于2026年12月3日。</p></blockquote>
+
+<p><a href="/blog/2026/12/09/smart-recomposition-in-jetpack-compose-computed-state-and-deferred-reads/"><img src="https://cdn-images-1.medium.com/max/1024/1*55KgHJ_Ynd1-gjr5EF6k2Q.png" title="auto auto" ></a></p>
+
+<!-- more -->
+
+
+<p>设想这样一个页面：上面有滚动内容、视差图像，以及一个当用户向下滚动时弹出的按钮。</p>
+
+<p>这三个元素都与滚动状态相关，但并不一定需要相同程度的更新。</p>
+
+<p>视差效果必须根据滚动条的位置持续更新。浮动按钮只需要检查用户是否滚动过某个特定位置，而无需精确到每个像素。</p>
+
+<p>然而，如果按照简单的方法实现 Compose，则每次下面的状态发生变化时，两个组件都会重新组合。</p>
+
+<p>关键不在于可组合项的数量及其复杂的布局结构；而在于<strong>状态的读取位置，以及每一次状态更改对于 UI 是否关键。</strong></p>
+
+<p>Compose 为这个问题提供了两个很好的解决方案：派生状态或计算状态，它会根据计算结果选择变化；以及延迟状态读取，它会在稍后的渲染阶段观察状态。</p>
+
+<p>这两种方案针对的是两个不同的问题。了解这一点，才能做出更好的性能选择，而不是简单地试图减少重组次数。</p>
+
+<h2>重组只是渲染管线的一部分</h2>
+
+<p>Compose 通过三个主要阶段渲染 UI：</p>
+
+<ol>
+<li><strong>组合：</strong> 决定 UI 中应该存在哪些元素。</li>
+<li><strong>布局：</strong> 测量元素并确定它们的放置位置。</li>
+<li><strong>绘制：</strong> 将元素渲染到屏幕上。</li>
+</ol>
+
+
+<p>Compose 会追踪这些阶段中的快照状态读取。当状态值发生变化时，它会使用记录的依赖关系来确定哪些工作需要重新运行。</p>
+
+<p>例如：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+<span class='line-number'>6</span>
+<span class='line-number'>7</span>
+</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="k">var</span> <span class="py">padding</span> <span class="k">by</span> <span class="n">remember</span> <span class="p">{</span>
+</span><span class='line'>    <span class="n">mutableStateOf</span><span class="p">(</span><span class="m">8.</span><span class="n">dp</span><span class="p">)</span>
+</span><span class='line'><span class="p">}</span>
+</span><span class='line'><span class="n">Text</span><span class="p">(</span>
+</span><span class='line'>    <span class="n">text</span> <span class="p">=</span> <span class="s">&quot;Hello&quot;</span><span class="p">,</span>
+</span><span class='line'>    <span class="n">modifier</span> <span class="p">=</span> <span class="n">Modifier</span><span class="p">.</span><span class="n">padding</span><span class="p">(</span><span class="n">padding</span><span class="p">)</span>
+</span><span class='line'><span class="p">)</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>在组合期间构造 modifier 时会读取 padding 状态。更改该值会使相关的组合作用域失效。</p>
+
+<p>现在考虑另一种情况：滚动时图像的位置会发生变化。</p>
+
+<p>内容、尺寸和外观可以保持不变；只有位置需要改变。</p>
+
+<p>为了得到与布局相关的结果，为什么还需要再次进行组合？</p>
+
+<p>这就是 Compose 要延迟状态读取的原因。Compose 在组合期间并不需要所有状态的值。</p>
+
+<p>状态对象在哪里创建并不决定渲染阶段，在哪里读取它的值才决定。</p>
+
+<h2>智能重组：对有意义的变化做出反应，而不是对每个输入变化都做出反应</h2>
+
+<p>以我们滚动示例中的浮动按钮为例。</p>
+
+<p>一个基本的实现方式可能如下所示：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+<span class='line-number'>6</span>
+<span class='line-number'>7</span>
+<span class='line-number'>8</span>
+<span class='line-number'>9</span>
+<span class='line-number'>10</span>
+</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">@Composable</span>
+</span><span class='line'><span class="k">fun</span> <span class="nf">ScrollToTopButton</span><span class="p">(</span>
+</span><span class='line'>    <span class="n">listState</span><span class="p">:</span> <span class="n">LazyListState</span>
+</span><span class='line'><span class="p">)</span> <span class="p">{</span>
+</span><span class='line'>    <span class="k">val</span> <span class="py">showButton</span> <span class="p">=</span>
+</span><span class='line'>        <span class="n">listState</span><span class="p">.</span><span class="n">firstVisibleItemIndex</span> <span class="p">&gt;</span> <span class="m">0</span>
+</span><span class='line'>    <span class="k">if</span> <span class="p">(</span><span class="n">showButton</span><span class="p">)</span> <span class="p">{</span>
+</span><span class='line'>        <span class="n">ScrollToTopButtonContent</span><span class="p">()</span>
+</span><span class='line'>    <span class="p">}</span>
+</span><span class='line'><span class="p">}</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>这段代码完全有效。</p>
+
+<p>但由于可组合项在组合时会直接读取 <code>firstVisibleItemIndex</code>，这意味着它成为了该状态变化的观察者。在滚动过程中，列表的状态可能会频繁变化。</p>
+
+<p>按钮无需响应底层的所有更新。它只需要知道第一个可见项目的索引是否大于零。</p>
+
+<p>这是状态派生问题的一个完美例子。</p>
+
+<h2>引入 <code>computedStateOf</code></h2>
+
+<p>Compose Runtime 1.13.0 于 2026 年 11 月 18 日发布，引入了 <code>computedStateOf</code> 作为 <code>derivedStateOf</code> 的替代方案。</p>
+
+<p>该 API 会创建一个由计算支持的 <code>State</code>，它可以读取其他状态对象。它的一个重要特性是：当计算结果发生变化时，读取方会失效，而不是当某个输入状态发生变化时就失效。</p>
+
+<p>我们可以重写这个例子：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+<span class='line-number'>6</span>
+<span class='line-number'>7</span>
+<span class='line-number'>8</span>
+<span class='line-number'>9</span>
+<span class='line-number'>10</span>
+<span class='line-number'>11</span>
+<span class='line-number'>12</span>
+<span class='line-number'>13</span>
+</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">@Composable</span>
+</span><span class='line'><span class="k">fun</span> <span class="nf">ScrollToTopButton</span><span class="p">(</span>
+</span><span class='line'>    <span class="n">listState</span><span class="p">:</span> <span class="n">LazyListState</span>
+</span><span class='line'><span class="p">)</span> <span class="p">{</span>
+</span><span class='line'>    <span class="k">val</span> <span class="py">showButton</span> <span class="k">by</span> <span class="n">remember</span> <span class="p">{</span>
+</span><span class='line'>        <span class="n">computedStateOf</span> <span class="p">{</span>
+</span><span class='line'>            <span class="n">listState</span><span class="p">.</span><span class="n">firstVisibleItemIndex</span> <span class="p">&gt;</span> <span class="m">0</span>
+</span><span class='line'>        <span class="p">}</span>
+</span><span class='line'>    <span class="p">}</span>
+</span><span class='line'>    <span class="k">if</span> <span class="p">(</span><span class="n">showButton</span><span class="p">)</span> <span class="p">{</span>
+</span><span class='line'>        <span class="n">ScrollToTopButtonContent</span><span class="p">()</span>
+</span><span class='line'>    <span class="p">}</span>
+</span><span class='line'><span class="p">}</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>现在假设用户滚动浏览了一些项目。</p>
+
+<p>下方的滚动状态不断变化，但计算结果始终为 true。按钮不需要为这些变化再进行一次组合。</p>
+
+<p>当计算结果从 false 变为 true 时，Compose 会使观察方失效，以便 UI 显示按钮。</p>
+
+<p>这给我们提供了一个有用的区分：</p>
+
+<ul>
+<li>输入状态表示正在发生变化的内容。</li>
+<li>计算状态表示哪些变化对某个特定的 UI 决策至关重要。</li>
+</ul>
+
+
+<p>关键在于，<code>computedStateOf</code> 不会缓存计算结果。它会在每次读取其值时重新计算，并使用提供的变更策略（默认是结构相等）来判断结果是否发生变化。</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*yt9Eq-AI4Jmm3ZKnNxoQSg.png" alt="无标题图像" /></p>
+
+<p>它非常适合执行布尔值、阈值和轻量级转换等低成本计算。</p>
+
+<p>该计算过程必须保持只读状态，不应产生副作用或修改其他状态对象。</p>
+
+<h2>是否应该替换所有 <code>derivedStateOf</code>？</h2>
+
+<p>不，这两个 API 的性能特征不同。</p>
+
+<p><code>derivedStateOf</code> 会缓存计算结果。当计算开销较大或结果会被多次访问时，使用它是合理的。</p>
+
+<p><code>computedStateOf</code> 避免了缓存开销，并按需重新计算。</p>
+
+<p>对于一个简单的条件，例如：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">listState</span><span class="p">.</span><span class="n">firstVisibleItemIndex</span> <span class="p">&gt;</span> <span class="m">0</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>缓存的成本可能比评估条件本身更高。</p>
+
+<p>如果涉及对象分配、多个状态输入或任何昂贵的操作，那么使用缓存总是有用的。</p>
+
+<p>一个实用的选择规则是：</p>
+
+<ul>
+<li>对于频繁变化的状态驱动的轻量级派生，请使用 <code>computedStateOf</code>。</li>
+<li>当重复读取操作可以从缓存计算中获益时，请使用 <code>derivedStateOf</code>。</li>
+<li>当完全不需要过滤失效状态时，请使用普通的 Kotlin 属性或 getter。</li>
+</ul>
+
+
+<p>对于 Compose Runtime 版本低于 1.13 的项目，最好使用 <code>derivedStateOf</code>。</p>
+
+<h2>延迟状态读取：将依赖项移至需要它的阶段</h2>
+
+<p>状态派生方法解决的问题是：并非所有输入变化都必须使 UI 失效。</p>
+
+<p>如果所有输入变化都至关重要呢？</p>
+
+<p>我们需要视差图像随滚动而移动。任何过滤都会破坏这种行为。</p>
+
+<p>相反，我们需要修改 Compose 中读取状态的位置。</p>
+
+<p>请考虑以下实现方式：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">Modifier</span><span class="p">.</span><span class="n">offset</span><span class="p">(</span>
+</span><span class='line'>    <span class="n">with</span><span class="p">(</span><span class="n">LocalDensity</span><span class="p">.</span><span class="n">current</span><span class="p">)</span> <span class="p">{</span>
+</span><span class='line'>        <span class="p">(</span><span class="n">listState</span><span class="p">.</span><span class="n">firstVisibleItemScrollOffset</span> <span class="p">/</span> <span class="m">2</span><span class="p">).</span><span class="n">toDp</span><span class="p">()</span>
+</span><span class='line'>    <span class="p">}</span>
+</span><span class='line'><span class="p">)</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>这里在组合期间读取滚动偏移量，计算出的值会直接传给基于值的 <code>Modifier.offset</code> 重载。</p>
+
+<p>当用户滚动时，状态发生变化，组合作用域失效。随后 Compose 会执行后续的渲染工作。</p>
+
+<p>图像只需要一个新位置，内容并没有改变。</p>
+
+<p>Compose 提供了一个基于 lambda 表达式的重载，将读取操作移至 Layout 的放置步骤中：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+<span class='line-number'>6</span>
+</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">Modifier</span><span class="p">.</span><span class="n">offset</span> <span class="p">{</span>
+</span><span class='line'>    <span class="n">IntOffset</span><span class="p">(</span>
+</span><span class='line'>        <span class="n">x</span> <span class="p">=</span> <span class="m">0</span><span class="p">,</span>
+</span><span class='line'>        <span class="n">y</span> <span class="p">=</span> <span class="n">listState</span><span class="p">.</span><span class="n">firstVisibleItemScrollOffset</span> <span class="p">/</span> <span class="m">2</span>
+</span><span class='line'>    <span class="p">)</span>
+</span><span class='line'><span class="p">}</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>这种区别并非纯粹的语法区别。</p>
+
+<p>该 lambda 在布局放置阶段运行。此时 Compose 框架已经知道滚动状态，因此无需重组即可重新开始放置。</p>
+
+<p>如果修改只影响放置过程，就可以跳过测量步骤。</p>
+
+<p>这对于滚动、视差动画和其他基于位置的动画尤其有用。</p>
+
+<h2>绘图工作还可以进一步推迟</h2>
+
+<p>并非所有频繁变动的属性都会影响布局。</p>
+
+<p>考虑一个动画 alpha 值：</p>
+
+<figure class='code'><figcaption><span></span></figcaption><div class="highlight"><table><tr><td class="gutter"><pre class="line-numbers"><span class='line-number'>1</span>
+<span class='line-number'>2</span>
+<span class='line-number'>3</span>
+<span class='line-number'>4</span>
+<span class='line-number'>5</span>
+<span class='line-number'>6</span>
+<span class='line-number'>7</span>
+<span class='line-number'>8</span>
+<span class='line-number'>9</span>
+<span class='line-number'>10</span>
+<span class='line-number'>11</span>
+<span class='line-number'>12</span>
+<span class='line-number'>13</span>
+<span class='line-number'>14</span>
+</pre></td><td class='code'><pre><code class='kotlin'><span class='line'><span class="n">@Composable</span>
+</span><span class='line'><span class="k">fun</span> <span class="nf">FadingContent</span><span class="p">(</span>
+</span><span class='line'>    <span class="n">targetAlpha</span><span class="p">:</span> <span class="n">Float</span>
+</span><span class='line'><span class="p">)</span> <span class="p">{</span>
+</span><span class='line'>    <span class="k">val</span> <span class="py">alpha</span> <span class="p">=</span> <span class="n">animateFloatAsState</span><span class="p">(</span>
+</span><span class='line'>        <span class="n">targetValue</span> <span class="p">=</span> <span class="n">targetAlpha</span><span class="p">,</span>
+</span><span class='line'>        <span class="n">label</span> <span class="p">=</span> <span class="s">&quot;contentAlpha&quot;</span>
+</span><span class='line'>    <span class="p">)</span>
+</span><span class='line'>    <span class="n">Box</span><span class="p">(</span>
+</span><span class='line'>        <span class="n">modifier</span> <span class="p">=</span> <span class="n">Modifier</span><span class="p">.</span><span class="n">graphicsLayer</span> <span class="p">{</span>
+</span><span class='line'>            <span class="k">this</span><span class="p">.</span><span class="n">alpha</span> <span class="p">=</span> <span class="n">alpha</span><span class="p">.</span><span class="n">value</span>
+</span><span class='line'>        <span class="p">}</span>
+</span><span class='line'>    <span class="p">)</span>
+</span><span class='line'><span class="p">}</span>
+</span></code></pre></td></tr></table></div></figure>
+
+
+<p>需要特别指出的是，动画结果会保存在 <code>State</code> 中，而不是在组合期间通过属性委托提取出来。</p>
+
+<p>读取发生在 <code>graphicsLayer</code> lambda 内部。</p>
+
+<p>在这种情况下，Compose 不需要执行任何组合和布局，而是更新绘制层。</p>
+
+<p>这个概念也用于其他绘制操作，例如 <code>drawBehind</code> 和 <code>drawWithContent</code>。</p>
+
+<p>合适的阶段取决于状态实际发生了哪些变化：</p>
+
+<ul>
+<li>内容或 UI 结构的变化属于组合阶段。</li>
+<li>位置变化通常可以在布局阶段处理。</li>
+<li>alpha、旋转和缩放等视觉属性通常可以在绘制阶段处理。</li>
+</ul>
+
+
+<p>按阶段划分的 Modifier 文档说明了哪些 Modifier 重载会在每个阶段评估其参数。</p>
+
+<h2>这些优化解决的是不同的问题</h2>
+
+<p>区分这两种方法非常重要。</p>
+
+<p>回顾一下之前的滚动页面。</p>
+
+<p>浮动按钮的可见性条件基于阈值。它无需响应每一个滚动事件。<code>computedStateOf</code> 会过滤状态更新，使组合只在值发生变化时才响应。</p>
+
+<p>视差图像有不同的需求。它需要每次相关的滚动更新，但这些更新只会影响它的位置。基于 lambda 的 <code>Modifier.offset</code> 会把状态读取移到布局阶段。</p>
+
+<p>一种方法减少不必要的失效，另一种方法避免在不需要时运行更早的渲染阶段。</p>
+
+<p>你可以在同一个页面中使用两者，而无需引入特殊的调度逻辑或手动协调重组。</p>
+
+<p>此外还有一个重要的限制——把读取推迟到更晚的阶段，并不意味着所有 UI 变化都适合延迟处理。如果读取会影响某个可组合项是否出现、显示什么文本或什么内容，那么组合也必须参与其中。</p>
+
+<p>其理念并不是把所有东西都移到绘制阶段，而是把每次读取都移到能够正确传达所需变化的最后一个阶段。</p>
+
+<h2>如何判断优化是否值得？</h2>
+
+<p>一个常见的错误是直接用重组次数来衡量性能。</p>
+
+<p>一个高效的可组合项发生重组，并不一定代价高昂。同样，即使一个高效的可组合项只重组一次，也可能因为在主线程上执行昂贵操作而出现卡顿。</p>
+
+<p>Android 的 Compose 工具指南明确指出：重组次数不能替代性能测量。此外，跳过带有自身参数和槽表的可组合项也会带来开销。</p>
+
+<p>排查时，我会针对不同目的使用三种工具：</p>
+
+<ul>
+<li><strong>Layout Inspector</strong> 可帮助识别哪些可组合项正在重组，以及观察到的行为是否符合预期。</li>
+<li><strong>Perfetto 组合追踪</strong> 可帮助确定组合实际耗时以及渲染工作发生的位置。</li>
+<li><strong>Macrobenchmark</strong> 提供了一种衡量用户旅程并比较优化前后性能的方法。</li>
+</ul>
+
+
+<p>Compose Runtime Tracing 1.13.0 还引入了 Recomposition Tracing，可在 Perfetto 追踪中提供状态读/写事件。一次状态写入可以与其触发的重组事件以及相应的调用堆栈关联起来。</p>
+
+<p>但有一个重要前提：重组追踪会带来额外开销。它应该用于排查原因，然后在进行性能测量时关闭。</p>
+
+<h2>停止孤立地优化重组</h2>
+
+<p>提高 Compose 性能的一个有效方法是在更改实现之前问自己两个问题：</p>
+
+<ul>
+<li><strong>每次输入变化都代表一次有意义的 UI 变化吗？</strong> 如果答案是否定的，请考虑派生一个更小的状态来过滤掉无关更新。</li>
+<li><strong>UI 是否需要通过组合来响应这次变化？</strong> 如果答案是否定的，请考虑把状态读取移到布局或绘制阶段。</li>
+</ul>
+
+
+<p>这些决策影响 Compose 渲染管线的不同部分。<code>computedStateOf</code> 有助于判断一次输入变化是否值得考虑，lambda 修饰符有助于判断 UI 应在何时做出反应。</p>
+
+<p>与试图从流程中消除所有重组相比，这个目标更有意义。</p>
+
+<p>Compose 不需要不惜代价地减少更新频率。它需要在合适的时间、出于合适的原因做出正确的更新。</p>
+</div>
+
+
+  <footer>
+    <p class="meta">
+      
+  
+
+<span class="byline author vcard">Posted by <span class="fn">Alex Hilton</span></span>
+
+      
+
+
+
+
+<time class='entry-date' datetime='2026-12-09'><span class='date'><span class='date-month'>Dec</span> <span class='date-day'>9</span><span class='date-suffix'>th</span>, <span class='date-year'>2026</span></span> <span class='time'>12:00 am</span></time>
+      
+
+<span class="categories">
+  
+    <a class='category' href='/blog/categories/compose/'>compose</a>
+  
+</span>
+
+
+    </p>
+    
+      <div class="sharing">
+  
+  
+  
+  
+    <!-- JiaThis Button BEGIN -->
+<div class="jiathis_style_32x32">
+	<a class="jiathis_button_qzone"></a>
+	<a class="jiathis_button_tsina"></a>
+	<a class="jiathis_button_tqq"></a>
+	<a class="jiathis_button_weixin"></a>
+	<a class="jiathis_button_renren"></a>
+	<a href="http://www.jiathis.com/share" class="jiathis jiathis_txt jtico jtico_jiathis" target="_blank"></a>
+	<a class="jiathis_counter_style"></a>
+</div>
+<script type="text/javascript" src="http://v3.jiathis.com/code/jia.js" charset="utf-8"></script>
+<!-- JiaThis Button END -->
+
+  
+</div>
+
+    
+    <p class="meta">
+      
+        <a class="basic-alignment left" href="/blog/2026/12/04/the-new-android-17-standard-why-memory-budgeting-is-no-longer-optional/" title="Previous Post: Android 17 内存预算成为必修课">&laquo; Android 17 内存预算成为必修课</a>
+      
+      
+    </p>
+  </footer>
+</article>
+
+  <section>
+    <h1>Comments</h1>
+    <div id="comments"></div>
+    <!-- Duoshuo COMMENT BEGIN -->
+<script src="https://imsun.github.io/gitment/dist/gitment.browser.js"></script>
+<script>
+    var clientId = 'bc66a01ef24d14fc282b'
+    var clientSecret = 'c7fd5e55db1776204fe201fe20c050b140982884'
+    var gitment = new Gitment({
+      id: 'toughcoder.net',
+      owner: 'alexhilton',
+      repo: 'alexhilton.github.io',
+      oauth: {
+        client_id: clientId,
+        client_secret: clientSecret,
+      },
+    })
+
+    gitment.render('comments')
+</script>
+<!-- Duoshuo COMMENT END -->
+
+  </section>
+
+</div>
+
+<aside class="sidebar">
+  
+    <section>
+    <div class="
+        col-lg-2 col-lg-offset-0
+        visible-lg-block
+        sidebar-container
+        catalog-container">
+        <div class="side-catalog">
+            <hr class="hidden-sm hidden-xs">
+            <h3>
+                <a class="catalog-toggle" href="#">CATALOG</a>
+            </h3>
+            <ul class="catalog-body"></ul>
+        </div>
+    </div>
+</section>
+<!-- Back to top and Scroll to bottom -->
+<a href="#" class="cd-top"></a>
+<a href="#" class="cd-bottom"></a>
+
+  
+</aside>
+
+
+    </div>
+  </div>
+  <footer role="contentinfo"><p>
+  Copyright &copy; 2026 - Alex Hilton -
+  <span class="credit">Powered by <a href="http://octopress.org">Octopress</a></span>
+</p>
+
+</footer>
+  
+
+
+
+
+
+
+
+
+
+<script type="text/javascript">
+    //async load function 
+    function async(u, c) {
+        var d = document, t = 'script',
+            o = d.createElement(t),
+            s = d.getElementsByTagName(t)[0];
+        o.src = u;
+        if (c) { o.addEventListener('load', function (e) { c(null, e); }, false); }
+        s.parentNode.insertBefore(o, s);
+    }
+
+    function generateCatalog (selector) {
+        var P = $('article'),a,n,t,l,i,c, id;
+        a = P.find('h2,h3,h4,h5,h6');
+        var index = 0;
+        a.each(function () {
+            n = $(this).prop('tagName').toLowerCase();
+            id = $(this).prop('id');
+            if (!id) {
+                var nid = 'catalog-section-' + index;
+                $(this).attr('id', nid);
+                i = '#' + nid;
+            } else {
+                i = '#' + id;
+            }
+            t = $(this).text();
+            c = $('<a href="'+i+'" rel="nofollow">'+t+'</a>');
+            l = $('<li class="'+n+'_nav"></li>').append(c);
+            $(selector).append(l);
+            index++;
+        });
+        return true;
+    }
+
+    generateCatalog(".catalog-body");
+
+    // toggle side catalog
+    $(".catalog-toggle").click((function(e){
+        e.preventDefault();
+        $('.side-catalog').toggleClass("fold")
+    }))
+
+    /*
+     * Doc: https://github.com/davist11/jQuery-One-Page-Nav
+     * Fork by Hux to support padding
+     */
+    async("/javascripts/jquery.nav.js", function () {
+        $('.catalog-body').onePageNav({
+            currentClass: "active",
+            changeHash: !1,
+            easing: "swing",
+            filter: "",
+            scrollSpeed: 700,
+            scrollOffset: 0,
+            scrollThreshold: .2,
+            begin: null,
+            end: null,
+            scrollChange: null,
+            padding: 80
+        });
+    });
+
+// Navigation Scripts to Show Header on Scroll-Up
+jQuery(document).ready(function($) {
+    var MQL = 1170;
+
+    //primary navigation slide-in effect
+    if ($(window).width() > MQL) {
+        // We do not have the sticky nav bar so, first can be zero
+        var headerHeight = 0;
+        $('nav').each(function() {
+            var h = $(this).outerHeight(true);
+            headerHeight += h;
+        });
+        $('header').each(function() {
+            var h = $(this).outerHeight(true);
+            headerHeight += h;
+        });
+        $(window).on('scroll', {
+                previousTop: 0
+            },
+            function() {
+                var currentTop = $(window).scrollTop(),
+                    $catalog = $('.side-catalog');
+
+                this.previousTop = currentTop;
+
+                //adjust the appearance of side-catalog
+                $catalog.show()
+                if (currentTop > (headerHeight + 42)) {
+                    $catalog.addClass('fixed')
+                } else {
+                    $catalog.removeClass('fixed')
+                }
+            });
+    }
+});
+</script>
+
+<script>
+var _hmt = _hmt || [];
+(function() {
+  var hm = document.createElement("script");
+  hm.src = "https://hm.baidu.com/hm.js?3fab3b1bae08e6d4a5e638d9e8c6f40a";
+  var s = document.getElementsByTagName("script")[0];
+  s.parentNode.insertBefore(hm, s);
+})();
+</script>
+
+
+</body>
+</html>

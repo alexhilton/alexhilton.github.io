@@ -4,7 +4,7 @@
   <title><![CDATA[Category: Compose | 稀有猿诉]]></title>
   <link href="https://alexhilton.github.io/blog/categories/compose/atom.xml" rel="self"/>
   <link href="https://alexhilton.github.io/"/>
-  <updated>2026-12-04T13:29:16+00:00</updated>
+  <updated>2026-12-09T13:06:44+00:00</updated>
   <id>https://alexhilton.github.io/</id>
   <author>
     <name><![CDATA[Alex Hilton]]></name>
@@ -12,6 +12,308 @@
   </author>
   <generator uri="http://octopress.org/">Octopress</generator>
 
+  
+  <entry>
+    <title type="html"><![CDATA[Compose 智能重组：计算状态与延迟读取]]></title>
+    <link href="https://alexhilton.github.io/blog/2026/12/09/smart-recomposition-in-jetpack-compose-computed-state-and-deferred-reads/"/>
+    <updated>2026-12-09T00:00:00+00:00</updated>
+    <id>https://alexhilton.github.io/blog/2026/12/09/smart-recomposition-in-jetpack-compose-computed-state-and-deferred-reads</id>
+    <content type="html"><![CDATA[<blockquote><p>本文译自「Smart Recomposition in Jetpack Compose: Computed State and Deferred Reads」，原文链接<a href="https://proandroiddev.com/jetpack-compose-state-read-optimization-64e9fcbc4ca0">https://proandroiddev.com/jetpack-compose-state-read-optimization-64e9fcbc4ca0</a>，由Ravi Rawal发布于2026年12月3日。</p></blockquote>
+
+<p><a href=""><img src="https://cdn-images-1.medium.com/max/1024/1*55KgHJ_Ynd1-gjr5EF6k2Q.png" title="auto auto" ></a></p>
+
+<!-- more -->
+
+
+<p>设想这样一个页面：上面有滚动内容、视差图像，以及一个当用户向下滚动时弹出的按钮。</p>
+
+<p>这三个元素都与滚动状态相关，但并不一定需要相同程度的更新。</p>
+
+<p>视差效果必须根据滚动条的位置持续更新。浮动按钮只需要检查用户是否滚动过某个特定位置，而无需精确到每个像素。</p>
+
+<p>然而，如果按照简单的方法实现 Compose，则每次下面的状态发生变化时，两个组件都会重新组合。</p>
+
+<p>关键不在于可组合项的数量及其复杂的布局结构；而在于<strong>状态的读取位置，以及每一次状态更改对于 UI 是否关键。</strong></p>
+
+<p>Compose 为这个问题提供了两个很好的解决方案：派生状态或计算状态，它会根据计算结果选择变化；以及延迟状态读取，它会在稍后的渲染阶段观察状态。</p>
+
+<p>这两种方案针对的是两个不同的问题。了解这一点，才能做出更好的性能选择，而不是简单地试图减少重组次数。</p>
+
+<h2>重组只是渲染管线的一部分</h2>
+
+<p>Compose 通过三个主要阶段渲染 UI：</p>
+
+<ol>
+<li><strong>组合：</strong> 决定 UI 中应该存在哪些元素。</li>
+<li><strong>布局：</strong> 测量元素并确定它们的放置位置。</li>
+<li><strong>绘制：</strong> 将元素渲染到屏幕上。</li>
+</ol>
+
+
+<p>Compose 会追踪这些阶段中的快照状态读取。当状态值发生变化时，它会使用记录的依赖关系来确定哪些工作需要重新运行。</p>
+
+<p>例如：</p>
+
+<pre><code class="kotlin">var padding by remember {
+    mutableStateOf(8.dp)
+}
+Text(
+    text = "Hello",
+    modifier = Modifier.padding(padding)
+)
+</code></pre>
+
+<p>在组合期间构造 modifier 时会读取 padding 状态。更改该值会使相关的组合作用域失效。</p>
+
+<p>现在考虑另一种情况：滚动时图像的位置会发生变化。</p>
+
+<p>内容、尺寸和外观可以保持不变；只有位置需要改变。</p>
+
+<p>为了得到与布局相关的结果，为什么还需要再次进行组合？</p>
+
+<p>这就是 Compose 要延迟状态读取的原因。Compose 在组合期间并不需要所有状态的值。</p>
+
+<p>状态对象在哪里创建并不决定渲染阶段，在哪里读取它的值才决定。</p>
+
+<h2>智能重组：对有意义的变化做出反应，而不是对每个输入变化都做出反应</h2>
+
+<p>以我们滚动示例中的浮动按钮为例。</p>
+
+<p>一个基本的实现方式可能如下所示：</p>
+
+<pre><code class="kotlin">@Composable
+fun ScrollToTopButton(
+    listState: LazyListState
+) {
+    val showButton =
+        listState.firstVisibleItemIndex &gt; 0
+    if (showButton) {
+        ScrollToTopButtonContent()
+    }
+}
+</code></pre>
+
+<p>这段代码完全有效。</p>
+
+<p>但由于可组合项在组合时会直接读取 <code>firstVisibleItemIndex</code>，这意味着它成为了该状态变化的观察者。在滚动过程中，列表的状态可能会频繁变化。</p>
+
+<p>按钮无需响应底层的所有更新。它只需要知道第一个可见项目的索引是否大于零。</p>
+
+<p>这是状态派生问题的一个完美例子。</p>
+
+<h2>引入 <code>computedStateOf</code></h2>
+
+<p>Compose Runtime 1.13.0 于 2026 年 11 月 18 日发布，引入了 <code>computedStateOf</code> 作为 <code>derivedStateOf</code> 的替代方案。</p>
+
+<p>该 API 会创建一个由计算支持的 <code>State</code>，它可以读取其他状态对象。它的一个重要特性是：当计算结果发生变化时，读取方会失效，而不是当某个输入状态发生变化时就失效。</p>
+
+<p>我们可以重写这个例子：</p>
+
+<pre><code class="kotlin">@Composable
+fun ScrollToTopButton(
+    listState: LazyListState
+) {
+    val showButton by remember {
+        computedStateOf {
+            listState.firstVisibleItemIndex &gt; 0
+        }
+    }
+    if (showButton) {
+        ScrollToTopButtonContent()
+    }
+}
+</code></pre>
+
+<p>现在假设用户滚动浏览了一些项目。</p>
+
+<p>下方的滚动状态不断变化，但计算结果始终为 true。按钮不需要为这些变化再进行一次组合。</p>
+
+<p>当计算结果从 false 变为 true 时，Compose 会使观察方失效，以便 UI 显示按钮。</p>
+
+<p>这给我们提供了一个有用的区分：</p>
+
+<ul>
+<li>输入状态表示正在发生变化的内容。</li>
+<li>计算状态表示哪些变化对某个特定的 UI 决策至关重要。</li>
+</ul>
+
+
+<p>关键在于，<code>computedStateOf</code> 不会缓存计算结果。它会在每次读取其值时重新计算，并使用提供的变更策略（默认是结构相等）来判断结果是否发生变化。</p>
+
+<p><img src="https://cdn-images-1.medium.com/max/1024/1*yt9Eq-AI4Jmm3ZKnNxoQSg.png" alt="无标题图像" /></p>
+
+<p>它非常适合执行布尔值、阈值和轻量级转换等低成本计算。</p>
+
+<p>该计算过程必须保持只读状态，不应产生副作用或修改其他状态对象。</p>
+
+<h2>是否应该替换所有 <code>derivedStateOf</code>？</h2>
+
+<p>不，这两个 API 的性能特征不同。</p>
+
+<p><code>derivedStateOf</code> 会缓存计算结果。当计算开销较大或结果会被多次访问时，使用它是合理的。</p>
+
+<p><code>computedStateOf</code> 避免了缓存开销，并按需重新计算。</p>
+
+<p>对于一个简单的条件，例如：</p>
+
+<pre><code class="kotlin">listState.firstVisibleItemIndex &gt; 0
+</code></pre>
+
+<p>缓存的成本可能比评估条件本身更高。</p>
+
+<p>如果涉及对象分配、多个状态输入或任何昂贵的操作，那么使用缓存总是有用的。</p>
+
+<p>一个实用的选择规则是：</p>
+
+<ul>
+<li>对于频繁变化的状态驱动的轻量级派生，请使用 <code>computedStateOf</code>。</li>
+<li>当重复读取操作可以从缓存计算中获益时，请使用 <code>derivedStateOf</code>。</li>
+<li>当完全不需要过滤失效状态时，请使用普通的 Kotlin 属性或 getter。</li>
+</ul>
+
+
+<p>对于 Compose Runtime 版本低于 1.13 的项目，最好使用 <code>derivedStateOf</code>。</p>
+
+<h2>延迟状态读取：将依赖项移至需要它的阶段</h2>
+
+<p>状态派生方法解决的问题是：并非所有输入变化都必须使 UI 失效。</p>
+
+<p>如果所有输入变化都至关重要呢？</p>
+
+<p>我们需要视差图像随滚动而移动。任何过滤都会破坏这种行为。</p>
+
+<p>相反，我们需要修改 Compose 中读取状态的位置。</p>
+
+<p>请考虑以下实现方式：</p>
+
+<pre><code class="kotlin">Modifier.offset(
+    with(LocalDensity.current) {
+        (listState.firstVisibleItemScrollOffset / 2).toDp()
+    }
+)
+</code></pre>
+
+<p>这里在组合期间读取滚动偏移量，计算出的值会直接传给基于值的 <code>Modifier.offset</code> 重载。</p>
+
+<p>当用户滚动时，状态发生变化，组合作用域失效。随后 Compose 会执行后续的渲染工作。</p>
+
+<p>图像只需要一个新位置，内容并没有改变。</p>
+
+<p>Compose 提供了一个基于 lambda 表达式的重载，将读取操作移至 Layout 的放置步骤中：</p>
+
+<pre><code class="kotlin">Modifier.offset {
+    IntOffset(
+        x = 0,
+        y = listState.firstVisibleItemScrollOffset / 2
+    )
+}
+</code></pre>
+
+<p>这种区别并非纯粹的语法区别。</p>
+
+<p>该 lambda 在布局放置阶段运行。此时 Compose 框架已经知道滚动状态，因此无需重组即可重新开始放置。</p>
+
+<p>如果修改只影响放置过程，就可以跳过测量步骤。</p>
+
+<p>这对于滚动、视差动画和其他基于位置的动画尤其有用。</p>
+
+<h2>绘图工作还可以进一步推迟</h2>
+
+<p>并非所有频繁变动的属性都会影响布局。</p>
+
+<p>考虑一个动画 alpha 值：</p>
+
+<pre><code class="kotlin">@Composable
+fun FadingContent(
+    targetAlpha: Float
+) {
+    val alpha = animateFloatAsState(
+        targetValue = targetAlpha,
+        label = "contentAlpha"
+    )
+    Box(
+        modifier = Modifier.graphicsLayer {
+            this.alpha = alpha.value
+        }
+    )
+}
+</code></pre>
+
+<p>需要特别指出的是，动画结果会保存在 <code>State</code> 中，而不是在组合期间通过属性委托提取出来。</p>
+
+<p>读取发生在 <code>graphicsLayer</code> lambda 内部。</p>
+
+<p>在这种情况下，Compose 不需要执行任何组合和布局，而是更新绘制层。</p>
+
+<p>这个概念也用于其他绘制操作，例如 <code>drawBehind</code> 和 <code>drawWithContent</code>。</p>
+
+<p>合适的阶段取决于状态实际发生了哪些变化：</p>
+
+<ul>
+<li>内容或 UI 结构的变化属于组合阶段。</li>
+<li>位置变化通常可以在布局阶段处理。</li>
+<li>alpha、旋转和缩放等视觉属性通常可以在绘制阶段处理。</li>
+</ul>
+
+
+<p>按阶段划分的 Modifier 文档说明了哪些 Modifier 重载会在每个阶段评估其参数。</p>
+
+<h2>这些优化解决的是不同的问题</h2>
+
+<p>区分这两种方法非常重要。</p>
+
+<p>回顾一下之前的滚动页面。</p>
+
+<p>浮动按钮的可见性条件基于阈值。它无需响应每一个滚动事件。<code>computedStateOf</code> 会过滤状态更新，使组合只在值发生变化时才响应。</p>
+
+<p>视差图像有不同的需求。它需要每次相关的滚动更新，但这些更新只会影响它的位置。基于 lambda 的 <code>Modifier.offset</code> 会把状态读取移到布局阶段。</p>
+
+<p>一种方法减少不必要的失效，另一种方法避免在不需要时运行更早的渲染阶段。</p>
+
+<p>你可以在同一个页面中使用两者，而无需引入特殊的调度逻辑或手动协调重组。</p>
+
+<p>此外还有一个重要的限制——把读取推迟到更晚的阶段，并不意味着所有 UI 变化都适合延迟处理。如果读取会影响某个可组合项是否出现、显示什么文本或什么内容，那么组合也必须参与其中。</p>
+
+<p>其理念并不是把所有东西都移到绘制阶段，而是把每次读取都移到能够正确传达所需变化的最后一个阶段。</p>
+
+<h2>如何判断优化是否值得？</h2>
+
+<p>一个常见的错误是直接用重组次数来衡量性能。</p>
+
+<p>一个高效的可组合项发生重组，并不一定代价高昂。同样，即使一个高效的可组合项只重组一次，也可能因为在主线程上执行昂贵操作而出现卡顿。</p>
+
+<p>Android 的 Compose 工具指南明确指出：重组次数不能替代性能测量。此外，跳过带有自身参数和槽表的可组合项也会带来开销。</p>
+
+<p>排查时，我会针对不同目的使用三种工具：</p>
+
+<ul>
+<li><strong>Layout Inspector</strong> 可帮助识别哪些可组合项正在重组，以及观察到的行为是否符合预期。</li>
+<li><strong>Perfetto 组合追踪</strong> 可帮助确定组合实际耗时以及渲染工作发生的位置。</li>
+<li><strong>Macrobenchmark</strong> 提供了一种衡量用户旅程并比较优化前后性能的方法。</li>
+</ul>
+
+
+<p>Compose Runtime Tracing 1.13.0 还引入了 Recomposition Tracing，可在 Perfetto 追踪中提供状态读/写事件。一次状态写入可以与其触发的重组事件以及相应的调用堆栈关联起来。</p>
+
+<p>但有一个重要前提：重组追踪会带来额外开销。它应该用于排查原因，然后在进行性能测量时关闭。</p>
+
+<h2>停止孤立地优化重组</h2>
+
+<p>提高 Compose 性能的一个有效方法是在更改实现之前问自己两个问题：</p>
+
+<ul>
+<li><strong>每次输入变化都代表一次有意义的 UI 变化吗？</strong> 如果答案是否定的，请考虑派生一个更小的状态来过滤掉无关更新。</li>
+<li><strong>UI 是否需要通过组合来响应这次变化？</strong> 如果答案是否定的，请考虑把状态读取移到布局或绘制阶段。</li>
+</ul>
+
+
+<p>这些决策影响 Compose 渲染管线的不同部分。<code>computedStateOf</code> 有助于判断一次输入变化是否值得考虑，lambda 修饰符有助于判断 UI 应在何时做出反应。</p>
+
+<p>与试图从流程中消除所有重组相比，这个目标更有意义。</p>
+
+<p>Compose 不需要不惜代价地减少更新频率。它需要在合适的时间、出于合适的原因做出正确的更新。</p>
+]]></content>
+  </entry>
   
   <entry>
     <title type="html"><![CDATA[提升 Android Compose 页面的流畅度]]></title>
@@ -1099,155 +1401,6 @@ sealed interface AppResult&lt;out T&gt; {
 <p>我的经验法则是：这种方法大约适用于十个功能，或者两个团队在同一个应用上协作开发。少于十个功能，或者两个团队在同一个应用上协作开发，就足以满足需求。多于十个功能，一个严格遵守边界的构建版本所带来的价值远超其成本。</p>
 
 <p>以上所有内容都包含在开源的 <a href="https://github.com/Yusubov-Engineering/modular-compose-template">modular-compose-template</a> 中，它会打开一个计数器页面，浏览来自 JSONPlaceholder 的帖子。这些页面故意设计得比较简洁；重点在于它们背后的逻辑。如果你在实际项目中尝试应用这些规则，我很想知道它们在哪些方面有所帮助，又在哪些方面遇到了阻碍。</p>
-]]></content>
-  </entry>
-  
-  <entry>
-    <title type="html"><![CDATA[将应用迁移到Navigation 3：痛点、加班和紧急修复]]></title>
-    <link href="https://alexhilton.github.io/blog/2026/07/06/migrate-to-navigation-3/"/>
-    <updated>2026-07-06T00:00:00+00:00</updated>
-    <id>https://alexhilton.github.io/blog/2026/07/06/migrate-to-navigation-3</id>
-    <content type="html"><![CDATA[<blockquote><p>本文译自「Migrating App to Navigation 3: Pain, Overtimes, and Hotfixes」，原文链接<a href="https://medium.com/proandroiddev/migrating-app-to-navigation-3-pain-overtimes-and-hotfixes-88321b59314b">https://medium.com/proandroiddev/migrating-app-to-navigation-3-pain-overtimes-and-hotfixes-88321b59314b</a>，由Tetiana Synytsyna发布于2026年6月30日。</p></blockquote>
-
-<p><a href=""><img src="https://miro.medium.com/v2/resize:fit:1400/format:webp/1*TgDxjDuRjydIOhSNkKAWrg.png" title="auto auto" ></a></p>
-
-<!-- more -->
-
-
-<p>2026 年初，我们将拥有超过 170 个页面的 Android 应用从 Navigation 2 迁移到了 Navigation 3。</p>
-
-<p>Navigation 3 引入了类型安全的目标位置、持久化的返回栈以及更现代化的导航 API。虽然整个迁移过程相对顺利，但我们仍然遇到了一些意想不到的挑战——从处理底部面板到修复发布后才出现的崩溃问题。</p>
-
-<p>在本文中，我将分享我们决定迁移的原因、迁移过程、遇到的问题以及从中汲取的经验教训。</p>
-
-<p>如果你正计划迁移到 Navigation 3，本文的经验或许能帮你节省一些时间，并避免一些麻烦。</p>
-
-<p>Navigation 2 的使用体验</p>
-
-<p>我们开始权衡技术债务与未来机遇，最终决定进行迁移。对我们而言，这不仅仅是“更新一个库”。</p>
-
-<p>我们将此次迁移视为对平台的一项投资。</p>
-
-<p>首先，我们的产品路线图已经涵盖平板电脑和折叠屏设备，而现有的导航实现与自适应布局和多窗格场景并不兼容。</p>
-
-<p>其次，导航堆栈逐渐被扩展功能和自定义逻辑所淹没。虽然它能够运行，但导航层中每个后续功能的维护成本都越来越高。</p>
-
-<p>我们明白迁移意味着风险、影响范围广以及潜在的回归问题。然而，推迟迁移只会增加技术债务，并使未来的迁移成本更高。</p>
-
-<p>是什么说服了我们</p>
-
-<h3>2025 年 11 月</h3>
-
-<p>我看到 Nav3 的稳定版本已发布，作为一名积极主动的开发人员，受到新导航方法的启发，我为下一个冲刺创建了一个调查任务。</p>
-
-<p>调查的目标很简单：评估迁移的可行性、受影响的区域、风险，并了解它对于我们应用程序的规模是否现实。很快，人们就清楚了：这并不容易。</p>
-
-<p>我立即发现了主要风险——增量迁移是不可能的。由于 Nav2 和 Nav3 之间缺乏向后兼容性，只有一次性迁移所有页面才能进行转换。部分迁移不是一种选择。</p>
-
-<p>调查结束后，领导和我评估了风险、潜在的回归以及未来几个季度的路线图。由于已经规划了自适应布局，因此迁移获得了批准。</p>
-
-<h3>2026 年 2 月</h3>
-
-<p>在下一个冲刺计划中，我被分配了一个专门的迁移冲刺，并且在整个持续时间（漫长而有趣且充满痛苦的两周）中，我专门从事导航工作。迁移完全是手动完成的。</p>
-
-<p>是的，我尝试过使用人工智能。但事实证明，对于遗留下来的代码库来说，迁移过于复杂。由于扩展功能、自定义导航解决方案和重要的依赖关系，Claude Code 有时会为我们的特定旧设置提供不一致的结果。它不会迁移到 Nav3，而是返回 Nav2 代码并写入：<em>“迁移成功完成，该项目现在可以在最新的稳定版本的导航上运行”。</em>但我们稍后会回到这一点。</p>
-
-<p>迁移到 Nav3 花了我漫长的两周时间，而且每天都加班。免责声明：不，公司没有强迫我。是的，他们会给我尽可能多的时间。是的，没有人让我写这个😄。</p>
-
-<p>有趣的事实：Gemini 和 Claude Code 估计整个迁移过程需要团队花费 6 至 8 周的时间。最终我一个人用了两周时间完成了。</p>
-
-<p>加班。为什么？</p>
-
-<h3>底页</h3>
-
-<p>在计划迁移时，我错过了一个关键细节 - 底页。 Nav3 没有现成的解决方案来通过导航显示底部表单。我必须围绕 <code>entry&lt;&gt;</code> 编写自己的、不太优雅的包装器，在 <code>metadata</code> 中传递信息，指示它是底部工作表，如果为真，则通过 <code>ModalBottomSheetLayout</code> （材料 3）而不是 <code>NavDisplay</code> 显示此页面。</p>
-
-<pre><code>val NavEntry&lt;out NavKey&gt;.isBottomSheet: Boolean
-    get() = metadata["isBottomSheet"] as? Boolean == true
-inline fun &lt;reified T : NavKey&gt; EntryProviderScope&lt;NavKey&gt;.bottomSheetEntry(
-    noinline content: @Composable (T) -&gt; Unit,
-) {
-    entry&lt;T&gt;(
-        metadata = mapOf("isBottomSheet" to true),
-        content = content
-    )
-}
-NavDisplay(
-    entries = navigationState.toEntries(mainEntryProvider)
-        .filter { it.isBottomSheet.not() },
-    onBack = { navigator.goBack() },
-)
-</code></pre>
-
-<p>这不是一个理想的解决方案——更多的是一个让我们能够继续前进的临时解决方案。如今，通过“SceneStrategy”存在更好的方法，我们后来替换了这个实现。</p>
-
-<p>深层链接</p>
-
-<p>完整的回归测试、稳定性和错误修复花费了大约一周半的时间。老实说，我以为我们会发现错误并再稳定一个月（只是不要告诉我的领导）。借助自动化测试，我们发现了大量很难手动重现的问题，但用户肯定会留下有关这些问题的评论。</p>
-
-<p>发布</p>
-
-<p>还记得我提到过我手动迁移了所有内容吗？尝试过人工智能，但失败了。好吧，在我们发布一个半月后，Google 专门针对 Nav3 迁移推出了 Claude Code 技能。</p>
-
-<p>我很好奇克劳德·科德会对我有多大帮助。我切换回迁移前分支并尝试使用 Claude Code 进行迁移。我可以自信地说，这可以节省我一周的工作时间。这意味着迁移速度会快两倍。是的，扩展和遗留代码仍然需要手动迁移，并且在 Claude Code 之后验证更改会花费大量时间，但不可否认的是，Claude Code 会优化我所做的大量单调的手动工作。</p>
-
-<p>此外，Google 已经为 Bottom Sheets 提供了内置解决方案 - 特别是通过“SceneStrategy”。我们已经用“BottomSheetSceneStrategy”替换了自定义解决方法。这种方法要方便得多。</p>
-
-<p>你可以在<a href="https://developer.android.com/guide/navigation/navigation-3/recipes/bottomsheet">此处</a>找到“BottomSheetSceneStrategy”的完整代码。</p>
-
-<p>因此，如果我没有急于迁移并等待几个月，那么由于 Claude Code 和 Bottom Sheets 的现成解决方案，迁移会更容易一些，并且开发速度会快两倍。不过，我认为稳定和修复错误所需的时间不会有太大变化。</p>
-
-<p>结论和经验教训</p>
-
-<p>我强烈建议在以下情况下权衡转向 Nav3 的必要性：</p>
-
-<ul>
-<li><strong>基于片段的架构：</strong> 在迁移之前，你必须完全摆脱片段。这可能意味着具有高风险的大规模重构。</li>
-<li><strong>紧迫的期限：</strong> 即使你已经使用 Compose 导航，迁移也会造成巨大的受影响区域，并且由于回归可能会给业务带来高昂的成本。</li>
-<li><strong>专有导航解决方案：</strong> 如果你的自定义解决方案已经稳定运行，则迁移可能是不合理的。</li>
-<li><strong>游戏：</strong> 如果你的应用程序是游戏并且你严格依赖屏幕方向（在本例中主要是横向），Google 允许例外以保持方向固定。</li>
-</ul>
-
-
-<p>优点</p>
-
-<p>整个迁移过程大致可以总结为：</p>
-
-<ul>
-<li><strong>团队：</strong> 1 名活跃且尚未精疲力竭的开发人员</li>
-<li><strong>开发时间：</strong> 2 周</li>
-<li><strong>解决合并冲突：</strong> 1 天</li>
-<li><strong>受影响区域：</strong> 302 个文件，或者简单地说 — 整个应用程序</li>
-<li><strong>测试和稳定：</strong> ~1.5 周</li>
-<li><strong>修补程序：</strong> 1</li>
-</ul>
-
-
-<p>至关重要的是，我们通过几个实际标准评估了迁移的成功：</p>
-
-<ul>
-<li>发布后导航流程的稳定性（崩溃和与导航相关的回归）。</li>
-<li>将新页面集成到新导航框架的速度。</li>
-<li>能够无缝构建自适应布局，无需额外的解决方法。</li>
-<li>调试导航堆栈（是否变得更容易重现场景）。</li>
-</ul>
-
-
-<p>迁移后，最明显的变化出现在日常开发中：</p>
-
-<ul>
-<li>新页面更容易连接导航，无需额外的扩展功能。</li>
-<li>导航堆栈更可预测且更易于调试。</li>
-<li>很大一部分遗留逻辑就这样消失了。</li>
-<li>Nav3 事实证明更接近于状态驱动的方法，并且自适应布局不再感觉像一个巨大的独立项目。</li>
-</ul>
-
-
-<p>但如果你还计划迁移，请分配更多时间来保持稳定，不要低估底部工作表，并仔细检查导航中的序列化设置。</p>
-
-<p>希望我的经验可以帮助你避免我的错误，让你的迁移更快、更少痛苦！</p>
-
-<p>祝撸码快乐！ 😃</p>
 ]]></content>
   </entry>
   
